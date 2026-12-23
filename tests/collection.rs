@@ -1,0 +1,114 @@
+use serde_json::{Value, json};
+use std::fs;
+use tokn::{
+    collector::{Roots, run},
+    usage::{Agent, Session, limits},
+};
+
+fn event(kind: &str, payload: Value) -> String {
+    json!({"timestamp":"2026-03-20T10:00:00Z","type":kind,"payload":payload}).to_string() + "\n"
+}
+fn legacy(n: u64) -> String {
+    event(
+        "event_msg",
+        json!({"type":"token_count","info":{"total_token_usage":{"total_tokens":n},"last_token_usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":20,"reasoning_output_tokens":10}},"rate_limits":{"primary":{"used_percent":55,"window_minutes":10080},"secondary":null}}),
+    )
+}
+
+#[test]
+fn modern_codex_counts_each_response_once_even_with_legacy_echoes() {
+    let mut s = Session::default();
+    let mut data = event("event_msg", json!({"type":"task_started"}));
+    for (model, id) in [("first", "a"), ("first", "a"), ("second", "b")] {
+        data += &event(
+            "token_usage_record",
+            json!({"response_id":id,"model":model,"usage":{"total_tokens":120}}),
+        );
+        data += &legacy(120);
+    }
+    s.read(Agent::Codex, data.as_bytes(), false).unwrap();
+    assert_eq!(s.total, 240);
+    assert!(s.active);
+    assert_eq!(s.days.values().next().unwrap()["second"], 120);
+    assert_eq!(s.limits.len(), 1);
+    assert_eq!(s.limits[0].label(), "Weekly");
+    s.read(
+        Agent::Codex,
+        event("event_msg", json!({"type":"task_complete"})).as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert!(!s.active)
+}
+
+#[test]
+fn incomplete_lines_and_legacy_duplicates() {
+    let mut s = Session::default();
+    let data = legacy(120) + &legacy(120) + &legacy(240);
+    s.read(Agent::Codex, &data.as_bytes()[..data.len() - 4], false)
+        .unwrap();
+    assert_eq!(s.total, 120);
+    s.read(Agent::Codex, &data.as_bytes()[s.offset as usize..], false)
+        .unwrap();
+    assert_eq!(s.total, 240);
+}
+
+#[test]
+fn claude_replays_split_messages_and_cache() {
+    let mut s = Session::default();
+    for (uuid, id) in [("1", "a"), ("2", "a"), ("1", "a"), ("3", "b")] {
+        let line=json!({"type":"assistant","uuid":uuid,"timestamp":"2026-03-20T10:00:00Z","message":{"id":id,"model":"claude-opus","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":3,"cache_read_input_tokens":9,"cache_creation_input_tokens":5}}}).to_string()+"\n";
+        s.read(Agent::Claude, line.as_bytes(), false).unwrap();
+    }
+    assert_eq!(s.total, 54);
+    assert!(!s.active);
+}
+
+#[test]
+fn windows_are_optional() {
+    assert!(limits(&json!({"primary":null,"secondary":null}), 0).is_empty());
+    let windows = limits(
+        &json!({"seven_day":{"used_percentage":12,"resets_at":1798322529}}),
+        1,
+    );
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].minutes, Some(10080));
+    assert_eq!(
+        limits(&json!({"primary":{"used_percent":33}}), 0)[0].minutes,
+        None
+    );
+}
+
+#[test]
+fn compressed_and_active_copies_do_not_double_count() {
+    let root = std::env::temp_dir().join(format!(
+        "tokn-test-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap()
+    ));
+    let roots = Roots {
+        codex: root.join("codex"),
+        claude: root.join("claude"),
+        data: root.join("data"),
+    };
+    let dir = roots.codex.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let meta = event("session_meta", json!({"id":"same"}));
+    let data = meta.clone() + &legacy(120);
+    let mut packed = zstd::encode_all(meta.as_bytes(), 1).unwrap();
+    packed.extend(zstd::encode_all(legacy(120).as_bytes(), 1).unwrap());
+    fs::write(dir.join("test.jsonl.zst"), packed).unwrap();
+    fs::write(dir.join("test.jsonl"), &data).unwrap();
+    for n in [120, 240] {
+        let mut got = None;
+        run(roots.clone(), false, |s| {
+            if s.pending == 0 {
+                got = Some(s.totals[0])
+            }
+            true
+        });
+        assert_eq!(got, Some(n));
+        fs::write(dir.join("test.jsonl"), data.clone() + &legacy(240)).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -1,0 +1,509 @@
+use crate::usage::{Agent, Days, Limit, Session};
+use chrono::{Local, NaiveDate};
+use notify::{RecursiveMode, Watcher};
+use rusqlite::{Connection, params};
+
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    fs::{self, File},
+    io::{self, BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use walkdir::WalkDir;
+
+#[derive(Clone, Debug)]
+pub struct Roots {
+    pub codex: PathBuf,
+    pub claude: PathBuf,
+    pub data: PathBuf,
+}
+impl Default for Roots {
+    fn default() -> Self {
+        let home = env::home_dir().unwrap_or_default();
+        let path = |key: &str, fallback: PathBuf| {
+            env::var_os(key)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(fallback)
+        };
+        Self {
+            codex: path("CODEX_HOME", home.join(".codex")),
+            claude: path("CLAUDE_CONFIG_DIR", home.join(".claude")),
+            data: path(
+                "TOKN_DATA",
+                path("LOCALAPPDATA", home.join(".local/share")).join("Tokn"),
+            ),
+        }
+    }
+}
+impl Roots {
+    fn folders(&self) -> [(Agent, PathBuf); 4] {
+        [
+            (Agent::Codex, self.codex.join("sessions")),
+            (Agent::Codex, self.codex.join("archived_sessions")),
+            (Agent::Claude, self.claude.join("projects")),
+            (Agent::Claude, self.claude.join("transcripts")),
+        ]
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub agent: Agent,
+    pub title: String,
+    pub model: String,
+    pub total: u64,
+    pub last: i64,
+    pub active: bool,
+}
+impl Row {
+    pub fn running(&self, now: i64) -> bool {
+        self.active
+            && (0..if self.agent == Agent::Claude {
+                120
+            } else {
+                600
+            })
+                .contains(&(now - self.last))
+    }
+}
+#[derive(Default, Debug)]
+pub struct Snapshot {
+    pub days: Days,
+    pub rows: Vec<Row>,
+    pub limits: Vec<(Agent, Vec<Limit>)>,
+    pub pending: usize,
+    pub failed: usize,
+    pub cached: bool,
+    pub observing: bool,
+    pub totals: [u64; 2],
+}
+impl Snapshot {
+    pub fn day(&self, date: NaiveDate) -> u64 {
+        self.days
+            .get(&date)
+            .map(|m| m.values().sum())
+            .unwrap_or_default()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "Codex {} · Claude {} · today {} · {} days · {} sessions · {} pending · {} errors · windows {:?}",
+            self.totals[0],
+            self.totals[1],
+            self.day(Local::now().date_naive()),
+            self.days.len(),
+            self.rows.len(),
+            self.pending,
+            self.failed,
+            self.limits
+                .iter()
+                .map(|(a, v)| (a.name(), v.iter().map(|l| l.minutes).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: i64,
+    created: i64,
+}
+fn stamp(path: &Path) -> io::Result<Stamp> {
+    let m = path.metadata()?;
+    let time = |t: io::Result<SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |t| t.as_nanos() as i64)
+    };
+    Ok(Stamp {
+        len: m.len(),
+        modified: time(m.modified()),
+        created: time(m.created()),
+    })
+}
+
+fn packed(p: &Path) -> bool {
+    p.extension().is_some_and(|s| s == "zst")
+}
+fn valid(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.ends_with(".jsonl") || s.ends_with(".jsonl.zst"))
+}
+#[derive(Clone)]
+struct Entry {
+    agent: Agent,
+    stamp: Stamp,
+    session: Arc<Session>,
+}
+fn collect(path: &Path, agent: Agent, old: Option<&Entry>) -> io::Result<Entry> {
+    let mark = stamp(path)?;
+    let mut f = File::open(path)?;
+    let mut session = Session::default();
+    if packed(path) {
+        let mut reader = zstd::stream::read::Decoder::new(f)?;
+        reader.window_log_max(27)?;
+        session.read(agent, BufReader::with_capacity(128 * 1024, reader), true)?;
+    } else {
+        if let Some(prev) = old.filter(|p| {
+            p.stamp.created == mark.created
+                && p.stamp.len < mark.len
+                && p.session.offset <= mark.len
+        }) {
+            session = (*prev.session).clone();
+            f.seek(SeekFrom::Start(session.offset))?;
+        }
+        session.read(agent, BufReader::with_capacity(128 * 1024, f), false)?;
+    }
+    Ok(Entry {
+        agent,
+        stamp: mark,
+        session: Arc::new(session),
+    })
+}
+
+fn open_cache(data: &Path) -> Option<Connection> {
+    fs::create_dir_all(data).ok()?;
+    let c = Connection::open(data.join("usage.sqlite")).ok()?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        CREATE TABLE IF NOT EXISTS files_v1(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, born INTEGER, summary BLOB);").ok()?;
+    Some(c)
+}
+fn cached(c: &Connection, path: &Path, agent: Agent) -> Option<Entry> {
+    let (mark, bytes) = c
+        .query_row(
+            "SELECT size,mtime,born,summary FROM files_v1 WHERE path=?1",
+            [path.to_string_lossy().as_ref()],
+            |r| {
+                Ok((
+                    Stamp {
+                        len: r.get(0)?,
+                        modified: r.get(1)?,
+                        created: r.get(2)?,
+                    },
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .ok()?;
+    Some(Entry {
+        agent,
+        stamp: mark,
+        session: Arc::new(serde_json::from_slice(&bytes).ok()?),
+    })
+}
+fn store(c: &Connection, path: &Path, e: &Entry) -> bool {
+    let Ok(data) = serde_json::to_vec(&*e.session) else {
+        return false;
+    };
+    c.execute(
+        "INSERT OR REPLACE INTO files_v1 VALUES (?1,?2,?3,?4,?5)",
+        params![
+            path.to_string_lossy().as_ref(),
+            e.stamp.len,
+            e.stamp.modified,
+            e.stamp.created,
+            data
+        ],
+    )
+    .is_ok()
+}
+fn titles(root: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(data) = fs::read_to_string(root.join("session_index.jsonl")) {
+        for l in data.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(l)
+                && let (Some(k), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str())
+            {
+                out.insert(
+                    k.to_owned(),
+                    name.chars().filter(|c| !c.is_control()).take(96).collect(),
+                );
+            }
+        }
+    }
+    out
+}
+pub fn claude_status(data: &Path, input: impl io::Read) -> io::Result<()> {
+    let v: serde_json::Value = serde_json::from_reader(input)?;
+    let items = crate::usage::limits(&v["rate_limits"], Local::now().timestamp());
+    fs::create_dir_all(data)?;
+    let path = data.join("claude-limits.json");
+    let tmp = data.join(format!("claude-{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(&items)?)?;
+    fs::rename(tmp, path)
+}
+
+#[derive(Default)]
+struct Index {
+    entries: HashMap<PathBuf, Entry>,
+    failed: HashSet<PathBuf>,
+    pending: HashSet<PathBuf>,
+    names: HashMap<String, String>,
+    watching: bool,
+    cache: Option<Connection>,
+}
+impl Index {
+    fn snapshot(&self, roots: &Roots) -> Snapshot {
+        let now = Local::now().timestamp();
+        let mut out = Snapshot {
+            pending: self.pending.len(),
+            failed: self.failed.len(),
+            cached: self.cache.is_some(),
+            observing: self.watching,
+            ..Default::default()
+        };
+        let mut selected = HashMap::new();
+        for (path, e) in &self.entries {
+            let s = &e.session;
+            let key = if s.id.is_empty() {
+                path.to_string_lossy()
+            } else {
+                std::borrow::Cow::Borrowed(s.id.as_str())
+            };
+            // A rollout can briefly exist in both the active and archive directories.
+            let prev = selected.entry((e.agent, key)).or_insert(e);
+            if (s.last, s.total, e.stamp.modified)
+                > (prev.session.last, prev.session.total, prev.stamp.modified)
+            {
+                *prev = e
+            }
+        }
+        let mut quota = None;
+        for e in selected.values() {
+            let s = &e.session;
+            if e.agent == Agent::Codex
+                && s.limit_at > 0
+                && quota.is_none_or(|q: &Session| q.limit_at < s.limit_at)
+            {
+                quota = Some(s)
+            }
+            if s.last == 0 && s.total == 0 {
+                continue;
+            }
+            out.totals[usize::from(e.agent == Agent::Claude)] += s.total;
+            for (day, models) in &s.days {
+                let target = out.days.entry(*day).or_default();
+                for (model, value) in models {
+                    *target.entry(model.clone()).or_default() += value
+                }
+            }
+            let title = self.names.get(&s.id).unwrap_or(&s.title);
+            out.rows.push(Row {
+                agent: e.agent,
+                title: if title.is_empty() {
+                    format!(
+                        "{} {}",
+                        e.agent.name(),
+                        s.id.chars().take(7).collect::<String>()
+                    )
+                } else {
+                    title.clone()
+                },
+                model: s.model.clone(),
+                total: s.total,
+                last: s.last,
+                active: s.active,
+            });
+        }
+        out.rows
+            .sort_by_key(|r| std::cmp::Reverse((r.running(now), r.last)));
+        if let Some(s) = quota
+            && !s.limits.is_empty()
+        {
+            out.limits.push((Agent::Codex, s.limits.clone()))
+        }
+        if let Ok(data) = fs::read(roots.data.join("claude-limits.json"))
+            && let Ok(items) = serde_json::from_slice::<Vec<Limit>>(&data)
+            && !items.is_empty()
+        {
+            out.limits.push((Agent::Claude, items))
+        }
+        out
+    }
+    fn finish(&mut self, path: PathBuf, result: io::Result<Entry>) {
+        self.pending.remove(&path);
+        match result {
+            Ok(e) => {
+                self.failed.remove(&path);
+                if self.cache.as_ref().is_some_and(|c| !store(c, &path, &e)) {
+                    self.cache = None
+                }
+                self.entries.insert(path, e);
+            }
+            Err(_) => {
+                if path.exists() {
+                    self.failed.insert(path);
+                }
+            }
+        }
+    }
+}
+
+enum Update {
+    File(PathBuf, io::Result<Entry>),
+    Change(Vec<PathBuf>),
+}
+type Job = (PathBuf, Agent, Option<Entry>);
+
+/// The backlog and newly appended events have independent readers so that a very
+/// large compressed archive never delays a live turn. Only this loop writes SQLite.
+pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool) {
+    let (tx, rx) = mpsc::channel();
+    let mut index = Index {
+        cache: open_cache(&roots.data),
+        names: titles(&roots.codex),
+        ..Default::default()
+    };
+    let worker = |tx: mpsc::Sender<Update>| {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        thread::spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::*;
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            for (path, agent, prev) in queue {
+                let result = collect(&path, agent, prev.as_ref());
+                if tx.send(Update::File(path, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        jobs
+    };
+    let cold = worker(tx.clone());
+    let live = worker(tx.clone());
+    let folders = roots.folders();
+    let notify_tx = tx.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(e) = event
+            && !e.kind.is_access()
+        {
+            let paths: Vec<_> = e
+                .paths
+                .into_iter()
+                .filter(|p| valid(p) || p.ends_with("claude-limits.json"))
+                .collect();
+            if !paths.is_empty() {
+                let _ = notify_tx.send(Update::Change(paths));
+            }
+        }
+    })
+    .ok();
+    let mut watched = HashSet::new();
+    let mut dirty = HashSet::new();
+    let mut last_scan = None;
+    let mut last_emit = Instant::now();
+    let mut changed = false;
+    let mut final_sent = false;
+    loop {
+        let scan = last_scan.is_none_or(|t: Instant| {
+            t.elapsed() > Duration::from_secs(if index.watching { 90 } else { 5 })
+        });
+        if scan {
+            let first = last_scan.is_none();
+            last_scan = Some(Instant::now());
+            if watch && let Some(w) = &mut watcher {
+                for dir in folders.iter().map(|(_, d)| d).chain([&roots.data]) {
+                    if !watched.contains(dir)
+                        && dir.is_dir()
+                        && w.watch(dir, RecursiveMode::Recursive).is_ok()
+                    {
+                        watched.insert(dir.clone());
+                    }
+                }
+                index.watching = folders
+                    .iter()
+                    .all(|(_, dir)| !dir.is_dir() || watched.contains(dir));
+            }
+            let mut list = Vec::new();
+            for (agent, dir) in &folders {
+                for file in WalkDir::new(dir)
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f.file_type().is_file() && valid(f.path()))
+                {
+                    let path = file.into_path();
+                    if let Ok(mark) = stamp(&path) {
+                        list.push((mark, path, *agent))
+                    }
+                }
+            }
+            list.sort_by_key(|(mark, _, _)| std::cmp::Reverse(mark.modified));
+            for (mark, path, agent) in list {
+                if first && let Some(e) = index.cache.as_ref().and_then(|c| cached(c, &path, agent))
+                {
+                    index.entries.insert(path.clone(), e);
+                }
+                if index.entries.get(&path).is_some_and(|e| e.stamp == mark)
+                    || !index.pending.insert(path.clone())
+                {
+                    continue;
+                }
+                let queue = if packed(&path) { &cold } else { &live };
+                let _ = queue.send((path.clone(), agent, index.entries.get(&path).cloned()));
+            }
+            changed = true;
+        }
+        let event = rx.recv_timeout(if changed || !dirty.is_empty() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        });
+        match event {
+            Ok(Update::File(path, result)) => {
+                index.finish(path, result);
+                changed = true;
+            }
+            Ok(Update::Change(paths)) => {
+                dirty.extend(paths);
+            }
+
+            Err(_) => {}
+        }
+        if !dirty.is_empty() && last_emit.elapsed() >= Duration::from_millis(250) {
+            dirty.retain(|p| {
+                if p.ends_with("claude-limits.json") {
+                    changed = true;
+                    return false;
+                }
+                if p.ends_with("session_index.jsonl") {
+                    index.names = titles(&roots.codex);
+                    changed = true;
+                    return false;
+                }
+                if index.pending.contains(p) {
+                    return true;
+                }
+                if let Some((agent, _)) = folders.iter().find(|(_, dir)| p.starts_with(dir))
+                    && let Ok(mark) = stamp(p)
+                    && index.entries.get(p).is_none_or(|e| e.stamp != mark)
+                {
+                    index.pending.insert(p.clone());
+                    let _ = live.send((p.clone(), *agent, index.entries.get(p).cloned()));
+                }
+                false
+            });
+        }
+        if !index.pending.is_empty() {
+            final_sent = false
+        }
+        if changed
+            && (last_emit.elapsed() > Duration::from_millis(700)
+                || index.pending.is_empty() && !final_sent)
+        {
+            let done = index.pending.is_empty();
+            if !publish(index.snapshot(&roots)) || (!watch && done) {
+                return;
+            }
+            last_emit = Instant::now();
+            changed = false;
+            final_sent = done;
+        }
+    }
+}
