@@ -73,7 +73,8 @@ unsafe fn apply() {
             a.panel.config.bar(&a.panel.data),
         )
     });
-    let _: () = msg_send![win,setAlphaValue:config.opacity as f64/100.];
+    let blur: Id = msg_send![win, contentView];
+    let _: () = msg_send![blur,setState:if config.opacity==100 {2isize}else{1isize}];
     let _: () = msg_send![status,setVisible:config.icon_visible()];
     let button: Id = msg_send![status, button];
     let rows: Vec<_> = values.iter().filter(|v| !v.is_empty()).collect();
@@ -414,7 +415,17 @@ pub fn run(roots: Roots) {
         let _: () = msg_send![window,setAcceptsMouseMovedEvents:true];
         let view: Id = msg_send![vclass, alloc];
         let view: Id = msg_send![view,initWithFrame:frame];
-        let _: () = msg_send![window,setContentView:view];
+        let blur: Id = msg_send![class!(NSVisualEffectView), alloc];
+        let blur: Id = msg_send![blur,initWithFrame:frame];
+        let _: () = msg_send![blur,setBlendingMode:0isize];
+        let _: () = msg_send![blur,setMaterial:13isize];
+        let _: () = msg_send![blur,setWantsLayer:true];
+        let layer: Id = msg_send![blur, layer];
+        let _: () = msg_send![layer,setCornerRadius:19f64];
+        let _: () = msg_send![layer,setMasksToBounds:true];
+        let _: () = msg_send![window,setContentView:blur];
+        let _: () = msg_send![view,setAutoresizingMask:18usize];
+        let _: () = msg_send![blur,addSubview:view];
         let _: bool = msg_send![window,makeFirstResponder:view];
         let tracking: Id = msg_send![class!(NSTrackingArea), alloc];
         let tracking: Id = msg_send![tracking,initWithRect:frame,options:0x283usize,owner:view,userInfo:null_mut::<AnyObject>()];

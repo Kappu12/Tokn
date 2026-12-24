@@ -41,6 +41,7 @@ struct Window {
     inbox: Inbox,
     notify: NOTIFYICONDATAW,
     frame: Option<Buffer>,
+    frost: Option<canvas::Frost>,
     previous: Option<(Buffer, Instant)>,
     scale: f32,
     width: i32,
@@ -126,6 +127,14 @@ unsafe fn layout(hwnd: HWND, anchor: bool) {
             .min(area.bottom - height - 10)
             .max(area.top)
     };
+    if anchor && IsWindowVisible(hwnd) == 0 {
+        let frost = if with(|a| a.panel.config.opacity < 100) {
+            canvas::Frost::sample(x, y, width, height)
+        } else {
+            None
+        };
+        with(|a| a.frost = frost);
+    }
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
     if SetWindowRgn(hwnd, region, 1) == 0 {
@@ -153,12 +162,7 @@ unsafe fn clipboard(hwnd: HWND) -> String {
 }
 unsafe fn appearance(hwnd: HWND) {
     let (config, tray, present) = with(|app| (app.panel.config, app.notify, app.in_tray));
-    SetLayeredWindowAttributes(
-        hwnd,
-        0,
-        (config.opacity as f32 * 2.55).round() as u8,
-        LWA_ALPHA,
-    );
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     if config.icon_visible() != present {
         let ok = Shell_NotifyIconW(if present { NIM_DELETE } else { NIM_ADD }, &tray) != 0;
         with(|app| app.in_tray = !present && ok);
@@ -176,6 +180,7 @@ unsafe fn hide(hwnd: HWND) {
     with(|app| app.previous = None);
     with(|app| {
         app.frame = None;
+        app.frost = None;
         app.animated = false;
         app.panel.focus = Action::None
     });
@@ -196,6 +201,11 @@ unsafe fn paint(hwnd: HWND) {
         if app.frame.is_none() {
             let buffer = Buffer::new(dc, app.width, app.height);
             let mut c = Canvas::new(buffer.dc, scale);
+            if app.panel.config.opacity < 100
+                && let Some(backdrop) = &mut app.frost
+            {
+                backdrop.paint(&mut c, app.panel.height());
+            }
             app.panel.draw(&mut c);
             app.frame = Some(buffer);
             let animate = app.motion && !app.panel.rings.is_empty();
@@ -344,14 +354,14 @@ unsafe fn focus(hwnd: HWND, action: Action) {
     }
     if old.same_chart(action) {
         let (top, bottom) = if matches!(action, Action::Day(_)) {
-            (270., 142.)
+            (233., 132.)
         } else {
-            (140., 36.)
+            (136., 29.)
         };
         let dirty = RECT {
-            left: (14. * scale) as i32,
+            left: (6. * scale) as i32,
             top: ((height - top) * scale) as i32,
-            right: (377. * scale) as i32,
+            right: (385. * scale) as i32,
             bottom: ((height - bottom) * scale) as i32,
         };
         InvalidateRect(hwnd, &dirty, 0);
@@ -675,6 +685,7 @@ pub fn run(roots: Roots) {
             inbox: inbox.clone(),
             notify,
             frame: None,
+            frost: None,
             previous: None,
             scale: 1.,
             width: 390,

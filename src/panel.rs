@@ -296,9 +296,9 @@ impl Panel {
                 Action::Newer
             };
         }
-        if (294. ..378.).contains(&y) && (19. ..368.).contains(&x) {
+        if (302. ..386.).contains(&y) && (19. ..368.).contains(&x) {
             let col = (((x - 19.) / 12.) as usize).min(28);
-            let row = ((y - 294.) / 12.) as usize;
+            let row = ((y - 302.) / 12.) as usize;
             let today = Local::now().date_naive();
             let offset =
                 (28 - col + self.back) * 7 + today.weekday().num_days_from_sunday() as usize;
@@ -306,7 +306,7 @@ impl Panel {
                 return Action::Day(today - Days::new((offset - row) as u64));
             }
         }
-        if (413. ..489.).contains(&y) && (17. ..373.).contains(&x) {
+        if (420. ..496.).contains(&y) && (17. ..373.).contains(&x) {
             return Action::Trend(((x - 24.) / 342. * 44.).round().clamp(0., 44.) as usize);
         }
         Action::None
@@ -456,7 +456,7 @@ impl Panel {
         let data = &self.data;
         self.rings.clear();
         let h = self.height();
-        c.background(h);
+        c.background(h, self.config.opacity);
         if self.settings {
             self.preferences(c);
             return;
@@ -825,14 +825,6 @@ impl Panel {
         let y = self.origin();
         match self.focus {
             Action::Day(day) => {
-                c.end(
-                    &format!("{} · {}", day.format("%b %-d"), count(self.data.day(day))),
-                    314.,
-                    y + 270.,
-                    175.,
-                    12,
-                    ICE,
-                );
                 let today = Local::now().date_naive();
                 let row = day.weekday().num_days_from_sunday() as i64;
                 let col = 28 + self.back as i64 - ((today - day).num_days() + row) / 7;
@@ -840,11 +832,41 @@ impl Panel {
                     return;
                 }
                 let x = 18.6 + col as f32 * 12.;
-                let top = y + 293.6 + row as f32 * 12.;
+                let top = y + 301.6 + row as f32 * 12.;
                 c.line(x + 1., top, x + 11., top, 1.3, WHITE);
                 c.line(x + 1., top + 12., x + 11., top + 12., 1.3, WHITE);
                 c.line(x, top + 1., x, top + 11., 1.3, WHITE);
                 c.line(x + 12., top + 1., x + 12., top + 11., 1.3, WHITE);
+                let label = format!("{} tokens", grouped(self.data.day(day)));
+                let width = (label.len() as f32 * 7.3 + 22.).clamp(128., 214.);
+                // Keep both the hovered cell and the chart labels clear.
+                let left = if x + 22. + width <= 380. {
+                    x + 22.
+                } else {
+                    (x - width - 10.).max(10.)
+                };
+                let ty = (top - 19.).clamp(y + 300., y + 339.);
+                c.box_fill(left, ty + 3., width, 48., 10., 0x70000000);
+                c.box_fill(left, ty, width, 48., 10., 0xff71859e);
+                c.box_fill(left + 1., ty + 1., width - 2., 46., 9., 0xff252e3c);
+                c.text(
+                    &day.format("%b %-d, %Y").to_string(),
+                    left + 10.,
+                    ty + 14.,
+                    width - 18.,
+                    11,
+                    ICE,
+                );
+                c.label(
+                    &label,
+                    left + 10.,
+                    ty + 32.,
+                    width - 18.,
+                    13,
+                    true,
+                    false,
+                    WHITE,
+                );
             }
             Action::Trend(i) => {
                 let today = Local::now().date_naive();
@@ -858,14 +880,14 @@ impl Panel {
                 c.end(
                     &format!("{} · {}", d.format("%b %-d"), count(n)),
                     370.,
-                    y + 400.,
+                    y + 407.,
                     195.,
                     12,
                     ICE,
                 );
                 let px = 24. + i as f32 * 342. / 44.;
-                let py = y + 478. - 55. * n as f32 / peak as f32;
-                c.line(px, y + 416., px, y + 483., 1., 0x7790c8ff);
+                let py = y + 485. - 55. * n as f32 / peak as f32;
+                c.line(px, y + 423., px, y + 490., 1., 0x7790c8ff);
                 c.box_fill(px - 4., py - 4., 8., 8., 4., 0xff18191c);
                 c.box_fill(px - 3., py - 3., 6., 6., 3., ICE);
             }
@@ -882,15 +904,13 @@ impl Panel {
             .map(|(_, m)| m)
             .filter(|m| m.values().any(|n| *n > 0))
             .count();
-        c.heading("Activity", y + 270.);
-        if !matches!(self.focus, Action::Day(_)) {
-            let info = format!("{active} active day{}", if active == 1 { "" } else { "s" });
-            c.end(&info, 314., y + 270., 175., 12, DIM);
-        }
+        c.heading("Activity", y + 266.);
+        let info = format!("{active} active day{}", if active == 1 { "" } else { "s" });
+        c.end(&info, 314., y + 266., 175., 12, DIM);
         c.text(
             "‹",
             330.,
-            y + 269.,
+            y + 265.,
             18.,
             19,
             if self.back < 24 { WHITE } else { RULE },
@@ -898,7 +918,7 @@ impl Panel {
         c.text(
             "›",
             357.,
-            y + 269.,
+            y + 265.,
             18.,
             19,
             if self.back > 0 { WHITE } else { RULE },
@@ -913,9 +933,9 @@ impl Panel {
                 }
                 let day = today - Days::new(ix as u64);
                 let x = 20. + col as f32 * 12.;
-                let cy = y + 295. + row as f32 * 12.;
+                let cy = y + 303. + row as f32 * 12.;
                 if day.day() == 1 && col < 27 {
-                    c.text(&day.format("%b").to_string(), x, y + 283., 38., 11, DIM)
+                    c.text(&day.format("%b").to_string(), x, y + 288., 38., 11, DIM)
                 }
                 let shade =
                     (5. * (values[ix as usize] as f32 / max as f32).powf(0.65)).ceil() as usize;
@@ -926,8 +946,8 @@ impl Panel {
                 c.box_fill(x, cy, 9., 9., 2., HEAT[shade])
             }
         }
-        c.heading("Trend", y + 400.);
-        c.text("45 days", 63., y + 400., 68., 11, DIM);
+        c.heading("Trend", y + 407.);
+        c.text("45 days", 63., y + 407., 68., 11, DIM);
         let peak = values[..45].iter().copied().max().unwrap_or_default();
         let pin = if matches!(self.focus, Action::Trend(_)) {
             None
@@ -935,7 +955,7 @@ impl Panel {
             c.end(
                 &format!("Peak {}", count(peak)),
                 370.,
-                y + 400.,
+                y + 407.,
                 195.,
                 12,
                 DIM,
@@ -945,7 +965,7 @@ impl Panel {
                 .ok()
                 .filter(|i: &usize| *i <= 44)
         };
-        let top = y + 416.;
+        let top = y + 423.;
         for off in [8., 35., 62.] {
             for i in 0..49 {
                 c.box_fill(24. + i as f32 * 7., top + off, 3., 1., 0., 0xff2c2f35)
@@ -974,13 +994,13 @@ impl Panel {
             c.text(
                 &(today - Days::new(i)).format("%b %-d").to_string(),
                 x,
-                y + 501.,
+                y + 508.,
                 80.,
                 11,
                 DIM,
             );
         }
-        c.end("Today", 370., y + 501., 80., 11, DIM);
+        c.end("Today", 370., y + 508., 80., 11, DIM);
     }
 }
 fn grouped(n: u64) -> String {

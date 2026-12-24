@@ -24,11 +24,12 @@ unsafe fn path() -> Id {
     msg_send![class!(NSBezierPath), bezierPath]
 }
 impl Canvas {
-    pub fn background(&self, h: f32) {
+    pub fn background(&self, h: f32, opacity: u8) {
         unsafe {
             let border: Id = msg_send![class!(NSBezierPath),bezierPathWithRoundedRect:rect(0.5,0.5,389.,h-1.),xRadius:19f64,yRadius:19f64];
             let gradient: Id = msg_send![class!(NSGradient), alloc];
-            let gradient: Id = msg_send![gradient,initWithStartingColor:color(0xff333c4b),endingColor:color(0xff151820)];
+            let alpha = ((opacity as u32 * 255 + 50) / 100) << 24;
+            let gradient: Id = msg_send![gradient,initWithStartingColor:color(alpha|0x333c4b),endingColor:color(alpha|0x151820)];
             let _: () = msg_send![gradient,drawInBezierPath:border,angle:90f64];
             let _: () = msg_send![gradient, release];
             stroke(border, 1., 0x42d8eaff);

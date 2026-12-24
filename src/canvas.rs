@@ -23,6 +23,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> RectF {
 }
 pub struct Canvas {
     g: *mut GpGraphics,
+    frosted: bool,
     format: *mut GpStringFormat,
     fonts: HashMap<(u8, bool), *mut GpFont>,
 }
@@ -87,17 +88,21 @@ impl Canvas {
         GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
         Self {
             g,
+            frosted: false,
             format,
             fonts: HashMap::new(),
         }
     }
-    pub fn background(&self, h: f32) {
+    pub fn background(&self, h: f32, opacity: u8) {
         unsafe {
-            // Opaque charcoal base with a cool highlight reflected by the rim.
-            // Desktop transparency is applied once to the finished frame.
+            let alpha = if self.frosted {
+                (opacity as u32 * 255 + 50) / 100
+            } else {
+                255
+            } << 24;
             GdipFillRectangle(
                 self.g,
-                gradient(0., h, 0xff29313e, 0xff151820).0,
+                gradient(0., h, alpha | 0x29313e, alpha | 0x151820).0,
                 -1.,
                 -1.,
                 392.,
@@ -294,6 +299,7 @@ pub unsafe fn icon() -> HICON {
 pub struct Buffer {
     pub dc: HDC,
     bitmap: HBITMAP,
+    bits: *mut u32,
     previous: HGDIOBJ,
 }
 impl Buffer {
@@ -321,6 +327,7 @@ impl Buffer {
         Self {
             dc,
             bitmap,
+            bits: bits.cast(),
             previous,
         }
     }
@@ -331,6 +338,75 @@ impl Drop for Buffer {
             SelectObject(self.dc, self.previous);
             DeleteObject(self.bitmap);
             DeleteDC(self.dc);
+        }
+    }
+}
+
+// Sample only the panel footprint when opening. GDI downsamples directly
+// into a tiny color grid; there is no full-resolution desktop bitmap.
+pub struct Frost {
+    colors: Vec<u32>,
+    width: i32,
+    height: i32,
+}
+impl Frost {
+    pub unsafe fn sample(x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let width = 24;
+        let height = (h * width / w.max(1)).clamp(16, 60);
+        let grid = Buffer::new(screen, width, height);
+        SetStretchBltMode(grid.dc, HALFTONE);
+        SetBrushOrgEx(grid.dc, 0, 0, null_mut());
+        let ok = StretchBlt(grid.dc, 0, 0, width, height, screen, x, y, w, h, SRCCOPY);
+        ReleaseDC(null_mut(), screen);
+        if ok == 0 || grid.bits.is_null() {
+            return None;
+        }
+        GdiFlush();
+        let data = std::slice::from_raw_parts(grid.bits, (width * height) as usize);
+        let mut colors = vec![0u32; data.len()];
+        // Binomial weights in both axes soften the already averaged cells.
+        let weights = [1u32, 4, 6, 4, 1];
+        for row in 0..height {
+            for col in 0..width {
+                let mut rgb = [0u32; 3];
+                for (j, wy) in weights.iter().enumerate() {
+                    let sy = (row + j as i32 - 2).clamp(0, height - 1);
+                    for (i, wx) in weights.iter().enumerate() {
+                        let sx = (col + i as i32 - 2).clamp(0, width - 1);
+                        let px = data[(sy * width + sx) as usize];
+                        for (k, v) in rgb.iter_mut().enumerate() {
+                            *v += ((px >> (8 * k)) & 255) * wx * wy;
+                        }
+                    }
+                }
+                colors[(row * width + col) as usize] =
+                    0xff000000 | ((rgb[2] >> 8) << 16) | ((rgb[1] >> 8) << 8) | (rgb[0] >> 8);
+            }
+        }
+        Some(Self {
+            colors,
+            width,
+            height,
+        })
+    }
+    pub unsafe fn paint(&mut self, c: &mut Canvas, h: f32) {
+        let mut img = null_mut();
+        if GdipCreateBitmapFromScan0(
+            self.width,
+            self.height,
+            self.width * 4,
+            0x26200a,
+            self.colors.as_mut_ptr().cast(),
+            &mut img,
+        ) == 0
+        {
+            GdipSetInterpolationMode(c.g, InterpolationModeBilinear);
+            c.frosted = GdipDrawImageRect(c.g, img.cast(), -12., -12., 414., h + 24.) == 0;
+            GdipDisposeImage(img.cast());
         }
     }
 }
