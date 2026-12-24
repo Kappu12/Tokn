@@ -52,12 +52,6 @@ The server listens on `127.0.0.1:7319` by default. `--lan` binds all IPv4 interf
 
 Set `TOKN_BIND` to override the listener or `TOKN_SERVER_DATA` to set the storage directory (default `./tokn-data`). Reuse the same directory on restart. Run `tokn-server --secret` in that directory's parent to display the key again. Protect the server directory and paired computers. They hold the shared secret. The server keeps one snapshot per device, up to 16. Disconnecting leaves earlier snapshots on the server.
 
-## Restoring a migrated device
-
-A migration can preload a device profile in the app data directory. The optional `history.json` contains daily model totals, costs and a partial day. It overrides overlapping completed days, then uses the higher of imported and live tokens on the partial day. New dates come from local logs. The session list continues to show per-session measurements and can differ from imported daily accounting.
-
-If a server administrator has **already staged** your Mac's own `device.id`, `history.json` and `sync.json` under `/srv/tokn/migration/mac`, quit Tokn and run `sh scripts/restore-macos.sh ssh-host` from the source directory. Use the SSH alias for that server. This builds the app, restores that identity over SSH, registers login launch and opens the menu bar app. Keep the build directory in place. Only use this profile on the original Mac. Pairing as a new device would count the original history twice. Treat the staging directory as private. It contains the shared secret.
-
 ## Local storage and checks
 
 Settings, the usage index and any pairing secret live in `%LOCALAPPDATA%\Tokn` on Windows or `~/Library/Application Support/Tokn` on macOS. Set `TOKN_DATA` to override. The index retains summaries after source logs rotate. To rebuild from only currently available files, quit Tokn and move `usage.sqlite` and its `-wal` and `-shm` companions out of that directory. Keep `device.id` to preserve the same sync identity.
