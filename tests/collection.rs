@@ -155,3 +155,43 @@ fn fork_keeps_its_identity() {
     assert_eq!(s.total, 321);
     assert_eq!(s.id, "child");
 }
+
+#[test]
+fn import_replaces_closed_days_and_yields_to_new_live_usage() {
+    let dir = std::env::temp_dir().join(format!(
+        "tokn-import-{}",
+        chrono::Local::now().timestamp_nanos_opt().unwrap()
+    ));
+    let roots = Roots {
+        data: dir.join("data"),
+        codex: dir.join("codex"),
+        claude: dir.join("claude"),
+    };
+    let sessions = roots.codex.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&roots.data).unwrap();
+    let day = chrono::DateTime::parse_from_rfc3339("2026-03-20T10:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let yesterday = day.pred_opt().unwrap();
+    let history = roots.data.join("history.json");
+    fs::write(&history, json!({"days":{(yesterday.to_string()):{"A":500},(day.to_string()):{"B":140}}, "partial_day":day,"costs":{(yesterday.to_string()):{"usd":12.5,"covered":500}}}).to_string()).unwrap();
+    let logs = legacy(120).replace("03-20", "03-19") + &legacy(240);
+    for (extra, expected) in [("", 140), (&legacy(360)[..], 240)] {
+        fs::write(sessions.join("a.jsonl"), logs.clone() + extra).unwrap();
+        let mut final_snapshot = None;
+        run(roots.clone(), false, |s| {
+            if s.pending == 0 {
+                final_snapshot = Some(s)
+            }
+            true
+        });
+        let s = final_snapshot.unwrap();
+        assert_eq!(s.day(yesterday), 500);
+        assert_eq!(s.costs[&yesterday].usd, 12.5);
+        assert_eq!(s.day(day), expected);
+        assert_eq!(s.rows.len(), 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

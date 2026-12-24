@@ -54,7 +54,7 @@ impl Roots {
         ]
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct Row {
     pub activity: Vec<NaiveDate>,
     pub agent: Agent,
@@ -305,8 +305,44 @@ pub fn claude_status(data: &Path, input: impl io::Read) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+/// A device-local import replaces overlapping calendar days. Never add a
+/// second copy of the same day's usage when the native log index catches up.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct History {
+    days: Days,
+    costs: std::collections::BTreeMap<NaiveDate, crate::pricing::Cost>,
+    partial_day: Option<NaiveDate>,
+    rows: Vec<Row>,
+    samples: HashMap<Agent, Vec<Limit>>,
+}
+impl History {
+    fn apply(&self, out: &mut Snapshot) {
+        for (&day, models) in &self.days {
+            // The final day may already contain new activity since export.
+            if Some(day) == self.partial_day && out.day(day) >= models.values().sum() {
+                continue;
+            }
+            out.days.insert(day, models.clone());
+            out.costs.remove(&day);
+            if let Some(cost) = self.costs.get(&day) {
+                out.costs.insert(day, *cost);
+            }
+        }
+        out.rows.extend(self.rows.iter().cloned());
+        for (&agent, samples) in &self.samples {
+            out.samples
+                .entry(agent)
+                .or_default()
+                .extend_from_slice(samples);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Index {
+    history: History,
+    invalid_history: bool,
     entries: HashMap<PathBuf, Entry>,
     failed: HashSet<PathBuf>,
     pending: HashSet<PathBuf>,
@@ -319,7 +355,7 @@ impl Index {
         let now = Local::now().timestamp();
         let mut out = Snapshot {
             pending: self.pending.len(),
-            failed: self.failed.len(),
+            failed: self.failed.len() + usize::from(self.invalid_history),
             cached: self.cache.is_some(),
             observing: self.watching,
             ..Default::default()
@@ -391,6 +427,7 @@ impl Index {
                 active: s.active,
             });
         }
+        self.history.apply(&mut out);
         out.rows
             .sort_by_key(|r| std::cmp::Reverse((r.running(now), r.last)));
         if let Some(s) = quota
@@ -443,7 +480,16 @@ type Job = (PathBuf, Agent, Option<Entry>);
 /// large compressed archive never delays a live turn. Only this loop writes SQLite.
 pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool) {
     let (tx, rx) = mpsc::channel();
+    let (history, invalid_history) = match fs::read(roots.data.join("history.json")) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(h) => (h, false),
+            Err(_) => (History::default(), true),
+        },
+        Err(e) => (History::default(), e.kind() != io::ErrorKind::NotFound),
+    };
     let mut index = Index {
+        history,
+        invalid_history,
         cache: open_cache(&roots.data),
         names: titles(&roots.codex),
         ..Default::default()

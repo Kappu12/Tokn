@@ -12,3 +12,4 @@ device.id
 *.jsonl
 *.log
 /dist/
+history.json

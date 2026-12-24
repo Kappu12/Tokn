@@ -10,12 +10,16 @@ use std::{
 pub enum Agent {
     Codex,
     Claude,
+    Omp,
+    Copilot,
 }
 impl Agent {
     pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
+            Self::Omp => "OMP",
+            Self::Copilot => "Copilot",
         }
     }
 }
@@ -346,6 +350,7 @@ impl Session {
         match agent {
             Agent::Codex => self.codex(&v, when),
             Agent::Claude => self.claude(&v, when),
+            Agent::Omp | Agent::Copilot => {} // Imported summaries only
         }
     }
 
