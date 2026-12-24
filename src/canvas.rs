@@ -93,14 +93,41 @@ impl Canvas {
     }
     pub fn background(&self, h: f32) {
         unsafe {
+            // Opaque charcoal base with a cool highlight reflected by the rim.
+            // Desktop transparency is applied once to the finished frame.
             GdipFillRectangle(
                 self.g,
-                gradient(0., h, 0xff222732, 0xff15171c).0,
+                gradient(0., h, 0xff29313e, 0xff151820).0,
                 -1.,
                 -1.,
                 392.,
                 h + 2.,
             );
+            GdipFillRectangle(
+                self.g,
+                gradient(0., 185., 0x16b8d5fa, 0x00b8d5fa).0,
+                0.,
+                0.,
+                390.,
+                184.,
+            );
+            let mut path = null_mut();
+            GdipCreatePath(FillModeWinding, &mut path);
+            for (x, y, angle) in [
+                (0.55, 0.55, 180.),
+                (350.45, 0.55, 270.),
+                (350.45, h - 39.55, 0.),
+                (0.55, h - 39.55, 90.),
+            ] {
+                GdipAddPathArc(path, x, y, 39., 39., angle, 90.);
+            }
+            GdipClosePathFigure(path);
+            let edge = gradient(0., h, 0x64e4f1ff, 0x1c98bafe);
+            let mut p = null_mut();
+            GdipCreatePen2(edge.0, 1.05, UnitPixel, &mut p);
+            GdipDrawPath(self.g, p, path);
+            GdipDeletePen(p);
+            GdipDeletePath(path);
         }
     }
     pub fn box_fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
@@ -271,7 +298,24 @@ pub struct Buffer {
 }
 impl Buffer {
     pub unsafe fn new(dc: HDC, w: i32, h: i32) -> Self {
-        let bitmap = CreateCompatibleBitmap(dc, w, h);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let mut bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            bitmap = CreateCompatibleBitmap(dc, w, h);
+        }
+
         let dc = CreateCompatibleDC(dc);
         let previous = SelectObject(dc, bitmap);
         Self {

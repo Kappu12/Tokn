@@ -15,8 +15,20 @@ mod panel;
 mod quota;
 #[cfg(any(windows, target_os = "macos"))]
 mod settings;
+#[cfg(any(windows, target_os = "macos"))]
+mod startup;
 
 fn main() {
+    #[cfg(any(windows, target_os = "macos"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--enable-startup")
+    {
+        if startup::set(true).is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     let roots = tokn::collector::Roots::default();
     if std::env::args_os()
         .nth(1)

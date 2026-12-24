@@ -32,6 +32,7 @@ const UPDATED: u32 = WM_APP + 2;
 const SHOW: u32 = WM_APP + 3;
 const ANIMATE: usize = 1;
 const CLOCK: usize = 2;
+const TRANSITION: usize = 3;
 const WIDTH: f32 = 390.;
 type Inbox = Arc<Mutex<Option<Snapshot>>>;
 
@@ -40,6 +41,7 @@ struct Window {
     inbox: Inbox,
     notify: NOTIFYICONDATAW,
     frame: Option<Buffer>,
+    previous: Option<(Buffer, Instant)>,
     scale: f32,
     width: i32,
     height: i32,
@@ -67,7 +69,24 @@ unsafe fn refresh(hwnd: HWND) {
     with(|app| app.frame = None);
     InvalidateRect(hwnd, null(), 0);
 }
+unsafe fn transition(hwnd: HWND) {
+    let fading = with(|app| {
+        if app.motion
+            && let Some(frame) = app.frame.take()
+        {
+            app.previous = Some((frame, Instant::now()));
+            return true;
+        }
+        false
+    });
+    if fading {
+        SetTimer(hwnd, TRANSITION, 16, None);
+    }
+    refresh(hwnd);
+}
 unsafe fn layout(hwnd: HWND, anchor: bool) {
+    KillTimer(hwnd, TRANSITION);
+    with(|app| app.previous = None);
     let mon = if anchor {
         MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST)
     } else {
@@ -153,6 +172,8 @@ unsafe fn hide(hwnd: HWND) {
     ShowWindow(hwnd, SW_HIDE);
     KillTimer(hwnd, ANIMATE);
     KillTimer(hwnd, CLOCK);
+    KillTimer(hwnd, TRANSITION);
+    with(|app| app.previous = None);
     with(|app| {
         app.frame = None;
         app.animated = false;
@@ -180,7 +201,7 @@ unsafe fn paint(hwnd: HWND) {
             let animate = app.motion && !app.panel.rings.is_empty();
             if animate != app.animated {
                 if animate {
-                    SetTimer(hwnd, ANIMATE, 40, None);
+                    SetTimer(hwnd, ANIMATE, 16, None);
                 } else {
                     KillTimer(hwnd, ANIMATE);
                 }
@@ -200,7 +221,40 @@ unsafe fn paint(hwnd: HWND) {
                 r.top,
                 SRCCOPY,
             );
-            if !app.panel.rings.is_empty() {
+            if matches!(app.panel.focus, Action::Day(_) | Action::Trend(_))
+                && r.bottom as f32 > (app.panel.height() - 275.) * scale
+            {
+                let mut overlay = Canvas::new(dc, scale);
+                app.panel.chart_overlay(&mut overlay);
+            }
+            if let Some((old, started)) = &app.previous {
+                let t = (started.elapsed().as_secs_f32() / 0.135).min(1.);
+                let alpha = (255. * (1. - t).powi(3)) as u8;
+                if alpha > 0 {
+                    AlphaBlend(
+                        dc,
+                        0,
+                        0,
+                        app.width,
+                        app.height,
+                        old.dc,
+                        0,
+                        0,
+                        app.width,
+                        app.height,
+                        BLENDFUNCTION {
+                            BlendOp: 0,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: alpha,
+                            AlphaFormat: 0,
+                        },
+                    );
+                } else {
+                    app.previous = None;
+                    KillTimer(hwnd, TRANSITION);
+                }
+            }
+            if !app.panel.rings.is_empty() && r.top as f32 <= (app.panel.height() - 412.) * scale {
                 let c = Canvas::new(dc, scale);
                 let angle = if app.motion {
                     (app.start.elapsed().as_secs_f32() * 310.) % 360.
@@ -278,11 +332,30 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
 }
 unsafe fn focus(hwnd: HWND, action: Action) {
-    if with(|app| {
-        let old = app.panel.focus;
-        app.panel.focus = action;
-        old != action
-    }) {
+    let (old, scale, height) = with(|app| {
+        (
+            std::mem::replace(&mut app.panel.focus, action),
+            app.scale,
+            app.panel.height(),
+        )
+    });
+    if old == action {
+        return;
+    }
+    if old.same_chart(action) {
+        let (top, bottom) = if matches!(action, Action::Day(_)) {
+            (270., 142.)
+        } else {
+            (140., 36.)
+        };
+        let dirty = RECT {
+            left: (14. * scale) as i32,
+            top: ((height - top) * scale) as i32,
+            right: (377. * scale) as i32,
+            bottom: ((height - bottom) * scale) as i32,
+        };
+        InvalidateRect(hwnd, &dirty, 0);
+    } else {
         refresh(hwnd)
     }
 }
@@ -317,11 +390,16 @@ unsafe fn update(hwnd: HWND) {
             }
         }
         let tip = wide(&lines.join("\n"));
+        if app.notify.szTip.starts_with(&tip) {
+            return None;
+        }
         app.notify.szTip.fill(0);
         app.notify.szTip[..tip.len()].copy_from_slice(&tip);
-        app.notify
+        Some(app.notify)
     });
-    Shell_NotifyIconW(NIM_MODIFY, &tray);
+    if let Some(tray) = tray {
+        Shell_NotifyIconW(NIM_MODIFY, &tray);
+    }
     if IsWindowVisible(hwnd) != 0 {
         if changed {
             layout(hwnd, false)
@@ -387,16 +465,32 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => {}
         },
         UPDATED => update(hwnd),
+        WM_TIMER if wp == TRANSITION => {
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_TIMER if wp == ANIMATE => {
             let rect = with(|a| RECT {
                 left: (17. * a.scale) as i32,
-                top: ((a.panel.height() - 520.) * a.scale) as i32,
+                top: ((a.panel.height() - 490.) * a.scale) as i32,
                 right: (36. * a.scale) as i32,
-                bottom: ((a.panel.height() - 447.) * a.scale) as i32,
+                bottom: ((a.panel.height() - 421.) * a.scale) as i32,
             });
             InvalidateRect(hwnd, &rect, 0);
         }
         WM_TIMER if wp == CLOCK => update(hwnd),
+        WM_SETCURSOR if lp as u16 == HTCLIENT as u16 => {
+            let actionable = with(|a| {
+                !matches!(
+                    a.panel.focus,
+                    Action::None | Action::Drag | Action::Quota(..) | Action::Row(_)
+                )
+            });
+            SetCursor(LoadCursorW(
+                null_mut(),
+                if actionable { IDC_HAND } else { IDC_ARROW },
+            ));
+            return 1;
+        }
         WM_MOUSEMOVE => {
             let mut t = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -409,8 +503,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_MOUSELEAVE => focus(hwnd, Action::None),
         WM_MOUSEWHEEL if with(|a| a.panel.browsing) => {
-            with(|a| a.panel.select(Action::HistoryPage(((wp >> 16) as i16) < 0)));
-            refresh(hwnd)
+            if with(|a| a.panel.scroll(-((wp >> 16) as i16 as f32) / 120.)) {
+                transition(hwnd)
+            }
         }
         WM_RBUTTONUP => tray_menu(hwnd),
         WM_LBUTTONDOWN if hit(lp) == Action::Drag => {
@@ -428,16 +523,32 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 } else {
                     with(|a| a.panel.select(action));
                 }
-                if matches!(action, Action::Setting(_) | Action::Menu) {
+                if matches!(
+                    action,
+                    Action::Floating | Action::KeepIcon | Action::Opacity(_)
+                ) {
                     appearance(hwnd);
-                    update(hwnd);
                 }
-                refresh(hwnd);
+                if !matches!(
+                    action,
+                    Action::None | Action::Drag | Action::Quota(..) | Action::Row(_)
+                ) {
+                    transition(hwnd)
+                }
             }
         }
         WM_KEYDOWN => match wp as u16 {
             VK_ESCAPE => {
-                if with(|a| matches!(a.panel.focus, Action::Quota(..) | Action::Row(_))) {
+                if with(|a| a.panel.settings || a.panel.browsing) {
+                    with(|a| {
+                        a.panel.select(if a.panel.settings {
+                            Action::Menu
+                        } else {
+                            Action::Sessions
+                        })
+                    });
+                    transition(hwnd);
+                } else if with(|a| matches!(a.panel.focus, Action::Quota(..) | Action::Row(_))) {
                     focus(hwnd, Action::None)
                 } else {
                     hide(hwnd)
@@ -482,7 +593,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         m if m == with(|a| a.taskbar) => {
             let tray = with(|a| a.notify);
             if with(|a| a.panel.config.icon_visible()) {
-                Shell_NotifyIconW(NIM_ADD, &tray);
+                let added = Shell_NotifyIconW(NIM_ADD, &tray) != 0;
+                with(|a| a.in_tray = added);
+                if added
+                    && !with(|a| a.panel.config.floating)
+                    && IsWindowVisible(hwnd) != 0
+                    && GetForegroundWindow() != hwnd
+                {
+                    hide(hwnd)
+                }
             }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -556,6 +675,7 @@ pub fn run(roots: Roots) {
             inbox: inbox.clone(),
             notify,
             frame: None,
+            previous: None,
             scale: 1.,
             width: 390,
             height: 766,

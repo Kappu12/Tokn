@@ -26,6 +26,9 @@ struct App {
     clock: Instant,
     motion: bool,
     timer: Id,
+    frame: Id,
+    prior: Id,
+    started: Instant,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 static INBOX: Mutex<Option<Snapshot>> = Mutex::new(None);
@@ -36,7 +39,10 @@ unsafe fn application() -> Id {
     msg_send![class!(NSApplication), sharedApplication]
 }
 unsafe fn repaint() {
-    let view = with(|a| a.view);
+    let view = with(|a| {
+        release_image(&mut a.frame);
+        a.view
+    });
     let _: () = msg_send![view,setNeedsDisplay:true];
 }
 unsafe fn visible() -> bool {
@@ -47,6 +53,9 @@ unsafe fn hide() {
     let (win, can) = with(|a| (a.window, a.panel.config.icon_visible()));
     if can {
         with(|a| {
+            release_image(&mut a.frame);
+            release_image(&mut a.prior);
+            a.panel.focus = Action::None;
             if !a.timer.is_null() {
                 let _: () = msg_send![a.timer, invalidate];
                 a.timer = null_mut();
@@ -163,13 +172,56 @@ unsafe extern "C-unwind" fn resign(_: &AnyObject, _: Sel, _: Id) {
         hide()
     }
 }
+unsafe fn release_image(slot: &mut Id) {
+    if !slot.is_null() {
+        let _: () = msg_send![*slot, release];
+        *slot = null_mut();
+    }
+}
+unsafe fn request_display() {
+    let view = with(|a| a.view);
+    let _: () = msg_send![view,setNeedsDisplay:true];
+}
+unsafe fn transition() {
+    with(|a| {
+        if a.motion && !a.frame.is_null() {
+            release_image(&mut a.prior);
+            a.prior = std::mem::replace(&mut a.frame, null_mut());
+            a.started = Instant::now();
+        } else {
+            release_image(&mut a.frame);
+        }
+    });
+    request_display()
+}
+unsafe fn composite(image: Id, h: f32, fraction: f64) {
+    let target = rect(0., 0., 390., h);
+    let _: () = msg_send![image,drawInRect:target,fromRect:target,operation:2usize,fraction:fraction,respectFlipped:true,hints:null_mut::<AnyObject>()];
+}
 unsafe extern "C-unwind" fn draw(_: &AnyObject, _: Sel, _: NSRect) {
     with(|a| {
         let mut c = Canvas;
-        a.panel.draw(&mut c);
-        let animate = a.motion && !a.panel.rings.is_empty();
+        let h = a.panel.height();
+        if a.frame.is_null() {
+            let image: Id = msg_send![class!(NSImage), alloc];
+            a.frame = msg_send![image,initWithSize:NSSize::new(390.,h as f64)];
+            let _: () = msg_send![a.frame,lockFocusFlipped:true];
+            a.panel.draw(&mut c);
+            let _: () = msg_send![a.frame, unlockFocus];
+        }
+        composite(a.frame, h, 1.);
+        a.panel.chart_overlay(&mut c);
+        if !a.prior.is_null() {
+            let t = (a.started.elapsed().as_secs_f64() / 0.135).min(1.);
+            if t < 1. {
+                composite(a.prior, h, (1. - t).powi(3))
+            } else {
+                release_image(&mut a.prior)
+            }
+        }
+        let animate = a.motion && (!a.panel.rings.is_empty() || !a.prior.is_null());
         if animate && a.timer.is_null() {
-            a.timer = msg_send![class!(NSTimer),scheduledTimerWithTimeInterval:0.05f64,target:a.view,selector:sel!(toknTick:),userInfo:null_mut::<AnyObject>(),repeats:true];
+            a.timer = msg_send![class!(NSTimer),scheduledTimerWithTimeInterval:(1.0f64/60.),target:a.view,selector:sel!(toknTick:),userInfo:null_mut::<AnyObject>(),repeats:true];
         } else if !animate && !a.timer.is_null() {
             let _: () = msg_send![a.timer, invalidate];
             a.timer = null_mut();
@@ -203,8 +255,8 @@ unsafe extern "C-unwind" fn updated(_: &AnyObject, _: Sel, _: Id) {
     }
 }
 unsafe extern "C-unwind" fn tick(_: &AnyObject, _: Sel, _: Id) {
-    if visible() && with(|a| a.motion && !a.panel.rings.is_empty()) {
-        repaint()
+    if visible() {
+        request_display()
     }
 }
 unsafe fn action(view: &AnyObject, e: Id) -> Action {
@@ -214,12 +266,44 @@ unsafe fn action(view: &AnyObject, e: Id) -> Action {
 }
 unsafe extern "C-unwind" fn moved(view: &AnyObject, _: Sel, e: Id) {
     let hit = action(view, e);
-    if with(|a| {
-        let old = a.panel.focus;
-        a.panel.focus = hit;
-        old != hit
-    }) {
+    let old = with(|a| std::mem::replace(&mut a.panel.focus, hit));
+    if old != hit {
+        if old.same_chart(hit) {
+            request_display()
+        } else {
+            repaint()
+        }
+    }
+}
+unsafe extern "C-unwind" fn scroll(_: &AnyObject, _: Sel, e: Id) {
+    let precise: bool = msg_send![e, hasPreciseScrollingDeltas];
+    let dy: f64 = msg_send![e, scrollingDeltaY];
+    let delta = if precise {
+        -dy as f32 / 190.
+    } else {
+        -(dy as f32).signum()
+    };
+    if dy != 0. && with(|a| a.panel.scroll(delta)) {
+        transition();
+    }
+}
+unsafe fn select(hit: Action) {
+    let resize = with(|a| {
+        let h = a.panel.height();
+        a.panel.select(hit);
+        a.panel.height() != h
+    });
+    if matches!(
+        hit,
+        Action::Choose(_) | Action::Logo | Action::Opacity(_) | Action::KeepIcon | Action::Floating
+    ) {
+        apply();
+    }
+    if resize {
+        layout(false);
         repaint()
+    } else {
+        transition()
     }
 }
 unsafe extern "C-unwind" fn leave(_: &AnyObject, _: Sel, _: Id) {
@@ -245,8 +329,8 @@ unsafe extern "C-unwind" fn click(view: &AnyObject, _: Sel, e: Id) {
             }
         }
         _ => {
-            with(|a| a.panel.select(hit));
-            apply();
+            select(hit);
+            return;
         }
     }
     repaint();
@@ -255,8 +339,9 @@ unsafe extern "C-unwind" fn key(_: &AnyObject, _: Sel, e: Id) {
     let code: u16 = msg_send![e, keyCode];
     if code == 53 {
         if with(|a| a.panel.settings) {
-            with(|a| a.panel.select(Action::Menu));
-            repaint()
+            select(Action::Menu)
+        } else if with(|a| a.panel.browsing) {
+            select(Action::Sessions)
         } else {
             hide()
         }
@@ -310,6 +395,10 @@ pub fn run(roots: Roots) {
             sel!(mouseDown:),
             click as unsafe extern "C-unwind" fn(_, _, Id),
         );
+        cls.add_method(
+            sel!(scrollWheel:),
+            scroll as unsafe extern "C-unwind" fn(_, _, Id),
+        );
         cls.add_method(sel!(keyDown:), key as unsafe extern "C-unwind" fn(_, _, Id));
         let vclass = cls.register();
         let frame = rect(0., 0., 390., 790.);
@@ -350,6 +439,9 @@ pub fn run(roots: Roots) {
             clock: Instant::now(),
             motion: !reduce,
             timer: null_mut(),
+            frame: null_mut(),
+            prior: null_mut(),
+            started: Instant::now(),
         }));
         let center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
         let _: () = msg_send![center,addObserver:view,selector:sel!(toknResign:),name:&*NSString::from_str("NSApplicationDidResignActiveNotification"),object:app];

@@ -25,7 +25,14 @@ unsafe fn path() -> Id {
 }
 impl Canvas {
     pub fn background(&self, h: f32) {
-        self.box_fill(0., 0., 390., h, 18., 0xff1b1e25);
+        unsafe {
+            let border: Id = msg_send![class!(NSBezierPath),bezierPathWithRoundedRect:rect(0.5,0.5,389.,h-1.),xRadius:19f64,yRadius:19f64];
+            let gradient: Id = msg_send![class!(NSGradient), alloc];
+            let gradient: Id = msg_send![gradient,initWithStartingColor:color(0xff333c4b),endingColor:color(0xff151820)];
+            let _: () = msg_send![gradient,drawInBezierPath:border,angle:90f64];
+            let _: () = msg_send![gradient, release];
+            stroke(border, 1., 0x42d8eaff);
+        }
     }
     pub fn box_fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, col: u32) {
         unsafe {
@@ -119,25 +126,31 @@ impl Canvas {
     ) {
         unsafe {
             let attrs = Self::attrs(size, bold, col);
-            let mut text = s.to_string();
-            loop {
-                let t = NSString::from_str(&text);
-                let bounds: NSSize = msg_send![&*t,sizeWithAttributes:attrs];
-                if bounds.width <= w as f64 || text.chars().count() < 2 {
-                    let dx = if right {
-                        x + w - bounds.width as f32
+            let mut t = NSString::from_str(s);
+            let mut bounds: NSSize = msg_send![&*t,sizeWithAttributes:attrs];
+            if bounds.width > w as f64 {
+                let mut offsets: Vec<_> = s.char_indices().map(|(i, _)| i).collect();
+                offsets.push(s.len());
+                let (mut lo, mut hi) = (0, offsets.len() - 1);
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let probe = NSString::from_str(&format!("{}…", &s[..offsets[mid]]));
+                    let size: NSSize = msg_send![&*probe,sizeWithAttributes:attrs];
+                    if size.width <= w as f64 {
+                        lo = mid
                     } else {
-                        x
-                    };
-                    let _: () = msg_send![&*t,drawAtPoint:point(dx,cy-bounds.height as f32/2.),withAttributes:attrs];
-                    break;
+                        hi = mid - 1
+                    }
                 }
-                if text.ends_with('…') {
-                    text.pop();
-                }
-                text.pop();
-                text.push('…');
+                t = NSString::from_str(&format!("{}…", &s[..offsets[lo]]));
+                bounds = msg_send![&*t,sizeWithAttributes:attrs];
             }
+            let dx = if right {
+                x + w - bounds.width as f32
+            } else {
+                x
+            };
+            let _: () = msg_send![&*t,drawAtPoint:point(dx,cy-bounds.height as f32/2.),withAttributes:attrs];
         }
     }
     pub fn text(&mut self, s: &str, x: f32, y: f32, w: f32, size: u8, col: u32) {

@@ -22,7 +22,8 @@ Tokn indexes existing sessions on first launch, including archived and compresse
 - Choose **Sessions → History → Total** to browse earlier sessions on this computer. Day and Month filter by dates with activity. Each row shows the full session total, model, last activity and a local title or identifier.
 - Choose **Day**, **Month** or **Total** at the top to change the headline and API estimate. Month starts on the first of this calendar month. Select an activity date to inspect that day's models.
 - Hover over a quota bar for pace, reset time, recorded remaining allowance and daily usage over the last 14 days. Tokn shows the windows the agent reports. Gaps in the readings limit how much usage can be assigned to a particular day.
-- Open **Settings** with the gear. Choose opacity, floating mode and icon visibility. Click either value to cycle through quota, tokens, estimated cost or Off. With one visible value macOS centers it in larger type. Two values stack beside the optional logo. Windows shows the values in the tray tooltip.
+- Open **Settings** with the gear. Set opacity, floating mode, icon visibility and launch at login. Enable login after moving the app to its permanent location. The registration points to the current executable.
+- On macOS, click the logo in the menu bar preview to toggle it. Select the top or bottom number to pick a metric or hide the value. Click the row label to restore a hidden number. A single number appears larger and centered. The logo remains available if both values are hidden. On Windows the tray tooltip shows quota and daily tokens.
 
 The history view lists usage summaries. Tokn cannot retrieve chats that only exist in the cloud. Codex sources are `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`). Claude Code sources are `projects` and `transcripts` under `CLAUDE_CONFIG_DIR` (default `~/.claude`).
 
@@ -37,7 +38,7 @@ printf '%s' "$payload" | /path/to/existing-status-command
 
 Tokn saves only quota readings from that input. It leaves agent configuration alone.
 
-Dollar values estimate standard short-context API usage using a [local price table](src/pricing.rs) based on [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change. Estimates exclude subscription fees, special processing tiers and tool charges. **Partial** means some usage lacks a rate or token breakdown.
+Dollar values estimate standard short-context API usage using a [local price table](src/pricing.rs) based on [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change. Estimates exclude subscription fees, special processing tiers and tool charges. The dollar figure includes only usage with a known rate and token breakdown. It is hidden when no recorded usage can be priced.
 
 ## Optional device sync
 
@@ -50,6 +51,12 @@ After the local index is ready, paired devices sync on startup and every 15 minu
 The server listens on `127.0.0.1:7319` by default. `--lan` binds all IPv4 interfaces. Use it only on a trusted private network and restrict inbound access to your devices. HTTP exposes the reusable authorization header to anyone who can intercept traffic. For remote use, keep the server on loopback behind an HTTPS reverse proxy and paste the full HTTPS origin. Do not expose port 7319 to the internet.
 
 Set `TOKN_BIND` to override the listener or `TOKN_SERVER_DATA` to set the storage directory (default `./tokn-data`). Reuse the same directory on restart. Run `tokn-server --secret` in that directory's parent to display the key again. Protect the server directory and paired computers. They hold the shared secret. The server keeps one snapshot per device, up to 16. Disconnecting leaves earlier snapshots on the server.
+
+## Restoring a migrated device
+
+A migration can preload a device profile in the app data directory. The optional `history.json` contains daily model totals, costs and a partial day. It overrides overlapping completed days, then uses the higher of imported and live tokens on the partial day. New dates come from local logs. The session list continues to show per-session measurements and can differ from imported daily accounting.
+
+If a server administrator has **already staged** your Mac's own `device.id`, `history.json` and `sync.json` under `/srv/tokn/migration/mac`, quit Tokn and run `sh scripts/restore-macos.sh ssh-host` from the source directory. Use the SSH alias for that server. This builds the app, restores that identity over SSH, registers login launch and opens the menu bar app. Keep the build directory in place. Only use this profile on the original Mac. Pairing as a new device would count the original history twice. Treat the staging directory as private. It contains the shared secret.
 
 ## Local storage and checks
 

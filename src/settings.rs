@@ -31,22 +31,20 @@ impl Period {
         let now = Local::now().date_naive();
         let mut tokens = 0;
         let mut usd = 0.;
-        let mut covered = 0;
+        let mut priced = false;
         for (day, models) in &data.days {
             if self.contains(*day, now) {
                 tokens += models.values().sum::<u64>();
                 if let Some(cost) = data.costs.get(day) {
                     usd += cost.usd;
-                    covered += cost.covered;
+                    priced |= cost.covered > 0;
                 }
             }
         }
-        let price = if covered == 0 && tokens > 0 {
-            "Unpriced".into()
-        } else if covered < tokens {
-            format!("~${:.2} partial", usd)
+        let price = if tokens == 0 || priced {
+            format!("${usd:.2}")
         } else {
-            format!("~${:.2}", usd)
+            String::new()
         };
         (tokens, price)
     }
@@ -66,7 +64,7 @@ impl Default for Settings {
         Self {
             floating: false,
             hide_icon: false,
-            opacity: 88,
+            opacity: 94,
             lines: [1, 2],
             logo: true,
             header: Period::Day,
@@ -106,11 +104,7 @@ impl Settings {
     pub fn bar(self, data: &Snapshot) -> [String; 2] {
         self.lines.map(|choice| match choice {
             2..=4 => crate::panel::count(Period::ALL[choice - 2].total(data).0),
-            5..=7 => Period::ALL[choice - 5]
-                .total(data)
-                .1
-                .replace(" partial", "*")
-                .replace('~', ""),
+            5..=7 => Period::ALL[choice - 5].total(data).1,
             1 | 8 | 9 => data
                 .limits
                 .iter()
