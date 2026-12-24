@@ -331,10 +331,16 @@ impl History {
         }
         out.rows.extend(self.rows.iter().cloned());
         for (&agent, samples) in &self.samples {
-            out.samples
-                .entry(agent)
-                .or_default()
-                .extend_from_slice(samples);
+            let points = out.samples.entry(agent).or_default();
+            // The import and local logs may contain the same quota transitions.
+            // Avoid counting a rise twice when one source recorded it later.
+            let mut last = HashMap::new();
+            for sample in samples {
+                let t = last.entry(sample.minutes).or_insert(0);
+                *t = (*t).max(sample.observed);
+            }
+            points.retain(|p| last.get(&p.minutes).is_none_or(|t| p.observed > *t));
+            points.extend_from_slice(samples);
         }
     }
 }
