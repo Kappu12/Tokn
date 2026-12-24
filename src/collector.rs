@@ -190,10 +190,23 @@ fn cached(c: &Connection, path: &Path, agent: Agent) -> Option<Entry> {
             },
         )
         .ok()?;
+    let session: Session = serde_json::from_slice(&bytes).ok()?;
+    // Invalidate older summaries that retained replayed parent metadata.
+    if agent == Agent::Codex
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && name.starts_with("rollout-")
+        && session.id.len() == 36
+        && !name
+            .trim_end_matches(".zst")
+            .trim_end_matches(".jsonl")
+            .ends_with(&session.id)
+    {
+        return None;
+    }
     Some(Entry {
         agent,
         stamp: mark,
-        session: Arc::new(serde_json::from_slice(&bytes).ok()?),
+        session: Arc::new(session),
     })
 }
 fn store(c: &Connection, path: &Path, e: &Entry) -> bool {
@@ -398,17 +411,34 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
     let mut watched = HashSet::new();
     let mut dirty = HashSet::new();
     let mut last_scan = None;
+    let mut discovery = Instant::now();
     let mut last_emit = Instant::now();
     let mut changed = false;
     let mut final_sent = false;
     loop {
-        let scan = last_scan.is_none_or(|t: Instant| {
-            t.elapsed() > Duration::from_secs(if index.watching { 90 } else { 5 })
-        });
+        // New agent installations can create their first log directory after startup.
+        let new_folder = if watch && discovery.elapsed() > Duration::from_secs(2) {
+            discovery = Instant::now();
+            folders
+                .iter()
+                .any(|(_, d)| !watched.contains(d) && d.is_dir())
+        } else {
+            false
+        };
+        let scan = new_folder
+            || last_scan.is_none_or(|t: Instant| {
+                t.elapsed() > Duration::from_secs(if index.watching { 90 } else { 5 })
+            });
         if scan {
             let first = last_scan.is_none();
             last_scan = Some(Instant::now());
             if watch && let Some(w) = &mut watcher {
+                if !watched.contains(&roots.codex)
+                    && roots.codex.is_dir()
+                    && w.watch(&roots.codex, RecursiveMode::NonRecursive).is_ok()
+                {
+                    watched.insert(roots.codex.clone());
+                }
                 for dir in folders.iter().map(|(_, d)| d).chain([&roots.data]) {
                     if !watched.contains(dir)
                         && dir.is_dir()

@@ -138,6 +138,11 @@ impl Session {
         let at = when.timestamp();
         match text(v, "type") {
             "session_meta" => {
+                // Forks may replay their parent's session_meta after their own.
+                // Keep the outer identity to attribute subsequent responses.
+                if !self.id.is_empty() {
+                    return;
+                }
                 let id = text(p, "id");
                 if !id.is_empty() {
                     self.id = clean(id)
@@ -151,6 +156,7 @@ impl Session {
             "token_usage_record" => {
                 let source = text(p, "thread_id");
                 if !source.is_empty() && !self.id.is_empty() && self.id != source {
+                    self.modern = true;
                     return;
                 }
                 let u = &p["usage"];
@@ -220,7 +226,9 @@ impl Session {
         }
         if self.id.is_empty() {
             self.id = clean(text(v, "sessionId"));
-            if let Some(name) = text(v, "cwd").rsplit(['\\', '/']).next() {
+            if self.title.is_empty()
+                && let Some(name) = text(v, "cwd").rsplit(['\\', '/']).next()
+            {
                 self.title = clean(name)
             }
         }
