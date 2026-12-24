@@ -238,6 +238,14 @@ unsafe extern "C-unwind" fn draw(_: &AnyObject, _: Sel, _: NSRect) {
         }
     });
 }
+unsafe extern "C-unwind" fn release_changed(_: &AnyObject, _: Sel, _: Id) {
+    if visible() {
+        repaint()
+    }
+}
+unsafe extern "C-unwind" fn restart(_: &AnyObject, _: Sel, _: Id) {
+    let _: () = msg_send![application(),terminate:null_mut::<AnyObject>()];
+}
 unsafe extern "C-unwind" fn updated(_: &AnyObject, _: Sel, _: Id) {
     if let Some(snapshot) = INBOX.lock().unwrap().take() {
         let resize = with(|a| {
@@ -401,6 +409,14 @@ pub fn run(roots: Roots) {
             scroll as unsafe extern "C-unwind" fn(_, _, Id),
         );
         cls.add_method(sel!(keyDown:), key as unsafe extern "C-unwind" fn(_, _, Id));
+        cls.add_method(
+            sel!(toknRelease:),
+            release_changed as unsafe extern "C-unwind" fn(_, _, Id),
+        );
+        cls.add_method(
+            sel!(toknRestart:),
+            restart as unsafe extern "C-unwind" fn(_, _, Id),
+        );
         let vclass = cls.register();
         let frame = rect(0., 0., 390., 790.);
         let window: Id = msg_send![wclass, alloc];
@@ -462,6 +478,16 @@ pub fn run(roots: Roots) {
             show()
         }
         let target = view as usize;
+        crate::updates::start(move |quit| {
+            autoreleasepool(|_| {
+                let selector = if quit {
+                    sel!(toknRestart:)
+                } else {
+                    sel!(toknRelease:)
+                };
+                let _: () = msg_send![target as Id,performSelectorOnMainThread:selector,withObject:null_mut::<AnyObject>(),waitUntilDone:false];
+            })
+        });
         std::thread::spawn(move || {
             tokn::sync::monitor(roots, move |s| {
                 *INBOX.lock().unwrap() = Some(s);

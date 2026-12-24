@@ -21,6 +21,10 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Contents/Info.plist"
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle"
+arch=$(rustc -vV | sed -n 's/^host: \([^-]*\).*/\1/p')
+ditto -c -k --keepParent "$bundle" "dist/tokn-macos-$arch.zip"
 printf 'Ready. Run open %s\n' "$bundle"

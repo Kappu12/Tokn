@@ -17,6 +17,8 @@ mod quota;
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
 mod startup;
+#[cfg(any(windows, target_os = "macos"))]
+mod updates;
 
 fn main() {
     #[cfg(any(windows, target_os = "macos"))]

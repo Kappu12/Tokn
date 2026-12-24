@@ -30,6 +30,7 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const TRAY: u32 = WM_APP + 1;
 const UPDATED: u32 = WM_APP + 2;
 const SHOW: u32 = WM_APP + 3;
+const RELEASE: u32 = WM_APP + 5;
 const ANIMATE: usize = 1;
 const CLOCK: usize = 2;
 const TRANSITION: usize = 3;
@@ -474,6 +475,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_RBUTTONUP => tray_menu(hwnd),
             _ => {}
         },
+        RELEASE if wp != 0 => {
+            DestroyWindow(hwnd);
+        }
+        RELEASE => {
+            if IsWindowVisible(hwnd) != 0 {
+                refresh(hwnd)
+            }
+        }
         UPDATED => update(hwnd),
         WM_TIMER if wp == TRANSITION => {
             InvalidateRect(hwnd, null(), 0);
@@ -622,6 +631,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub fn run(roots: Roots) {
     unsafe {
         let name = w!("Tokn.Native.Panel.1");
+        if std::env::args_os().any(|a| a == "--after-update") {
+            for _ in 0..100 {
+                if FindWindowW(name, null()).is_null() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let existing = FindWindowW(name, null());
         if !existing.is_null() {
             PostMessageW(existing, SHOW, 0, 0);
@@ -706,6 +723,9 @@ pub fn run(roots: Roots) {
             reveal(hwnd, false)
         }
         let target = hwnd as usize;
+        crate::updates::start(move |quit| {
+            PostMessageW(target as HWND, RELEASE, usize::from(quit), 0);
+        });
         std::thread::spawn(move || {
             tokn::sync::monitor(roots, move |snapshot| {
                 if let Ok(mut slot) = inbox.lock() {

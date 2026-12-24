@@ -52,6 +52,7 @@ impl Period {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub check_daily: bool,
     pub floating: bool,
     pub hide_icon: bool,
     pub opacity: u8,
@@ -62,6 +63,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            check_daily: true,
             floating: false,
             hide_icon: false,
             opacity: 94,

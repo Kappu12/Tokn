@@ -40,11 +40,17 @@ Tokn saves only quota readings from that input. It leaves agent configuration al
 
 Dollar values estimate standard short-context API usage using a [local price table](src/pricing.rs) based on [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change. Estimates exclude subscription fees, special processing tiers and tool charges. The dollar figure includes only usage with a known rate and token breakdown. It is hidden when no recorded usage can be priced.
 
+## App updates
+
+In Settings, choose **Check for updates** or leave **Check daily** enabled. Checks use the public GitHub Releases endpoint with no account, usage data or sync credentials. When a newer stable build is ready, the gear shows a dot. Select **Update** to download, verify and restart Tokn. The app folder must be writable. Settings and usage history live separately.
+
+For maintainers, match the package version in `Cargo.toml` to a stable release tag such as `v1.2.3`. Attach the release build for each supported architecture. On Windows, name the executable `tokn-windows-x86_64.exe` or `tokn-windows-aarch64.exe`. The macOS build script creates `dist/tokn-macos-aarch64.zip` or `dist/tokn-macos-x86_64.zip` for the host architecture. Tokn checks the [GitHub release asset](https://docs.github.com/en/rest/releases/assets) size and SHA-256 digest before installation. It skips source-only releases, missing checksums, prereleases and older versions. The checksum relies on the publishing account and GitHub. On macOS, Tokn also verifies the bundle signature.
+
 ## Optional device sync
 
 1. On a computer you trust, open a terminal in a persistent, private directory. Run `.\tokn-server.exe --lan` on Windows or `./tokn-server --lan` on macOS or Linux. To build just the server, run `cargo build --release --locked --bin tokn-server`. Linux builds need a C compiler, pkg-config and OpenSSL development headers.
 2. Keep the server running. In each app, open **Settings → Device sync**. Copy the server's private IP (for example `192.168.1.20`) and click **Paste address**. Copy the pairing secret printed in the terminal and click **Paste secret**.
-3. Pick an interval and click **Connect / Sync now**. Repeat on the other device with the same address and secret. Click **Connect / Sync now** again to refresh on demand. **Disconnect** stops syncing that device and clears its saved connection.
+3. Pick an interval and click **Connect**. Repeat on the other device with the same address and secret. Click **Sync now** to refresh on demand. **Disconnect** stops syncing that device and clears its saved connection.
 
 After the local index is ready, paired devices sync on startup and every 15 minutes by default. Choose 5, 15, 30 or 60 minutes. The app skips unchanged uploads during a run. It sends a random device ID and encrypted summaries of daily model counts and API estimates. Sessions, chat text, titles, file paths and quota readings stay local. Devices add their totals together. Indexing the same copied logs on two devices will count that usage twice.
 

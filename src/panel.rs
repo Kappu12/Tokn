@@ -105,6 +105,8 @@ pub enum Action {
     Menu,
     Period(Period),
     Startup,
+    Update,
+    DailyChecks,
     Floating,
     KeepIcon,
     Opacity(u8),
@@ -162,7 +164,7 @@ impl Action {
 impl Panel {
     pub fn height(&self) -> f32 {
         (670. + 88. * self.data.limits.len() as f32).max(if self.settings && MAC_EDITOR {
-            738.
+            784.
         } else {
             0.
         })
@@ -219,6 +221,9 @@ impl Panel {
                 Action::None
             };
         }
+        if y > self.height() - 55. && x >= 188. {
+            return Action::DailyChecks;
+        }
         if y > self.height() - 55. && x < 144. {
             return Action::Quit;
         }
@@ -228,6 +233,7 @@ impl Panel {
         let dy = y - Self::controls_y();
         let col = |n: usize| (((x - 111.) / 259. * n as f32) as usize).min(n - 1);
         match dy as i32 {
+            488..=528 if x >= 211. => Action::Update,
             20..=60 => Action::Floating,
             61..=102 if self.config.floating => Action::KeepIcon,
             103..=144 => Action::Startup,
@@ -373,6 +379,12 @@ impl Panel {
                 }
                 self.config.save();
             }
+            Action::DailyChecks => {
+                self.config.check_daily = !self.config.check_daily;
+                self.config.save();
+                crate::updates::preferences_changed();
+            }
+            Action::Update => crate::updates::action(),
             Action::Startup => {
                 if crate::startup::set(!self.startup).is_err() {
                     self.message = "Could not update login settings".into();
@@ -521,6 +533,9 @@ impl Panel {
                 2.,
                 WHITE,
             )
+        }
+        if matches!(crate::updates::state(), crate::updates::State::Available(_)) {
+            c.box_fill(362., 8., 10., 10., 5., ICE);
         }
         let period = self.config.header;
         c.text(
@@ -1309,6 +1324,67 @@ impl Panel {
             12,
             DIM,
         );
+        let update = crate::updates::state();
+        let cy = y + 509.;
+        c.box_fill(20., cy - 24., 350., 1., 0., RULE);
+        c.text(
+            &update.label(),
+            20.,
+            cy,
+            190.,
+            12,
+            if matches!(update, crate::updates::State::Available(_)) {
+                ICE
+            } else {
+                WHITE
+            },
+        );
+        c.box_fill(
+            213.,
+            cy - 17.,
+            157.,
+            34.,
+            9.,
+            if self.focus == Action::Update {
+                0xff44546c
+            } else {
+                0xff343e50
+            },
+        );
+        c.end(
+            update.button(),
+            if matches!(update, crate::updates::State::Available(_)) {
+                314.
+            } else {
+                351.
+            },
+            cy,
+            136.,
+            13,
+            ICE,
+        );
+        let bottom = self.height() - 30.;
+        c.end("Check daily", 318., bottom, 125., 13, DIM);
+        c.box_fill(
+            332.,
+            bottom - 10.,
+            38.,
+            20.,
+            10.,
+            if s.check_daily {
+                0xff67adeb
+            } else {
+                0xff454b55
+            },
+        );
+        c.box_fill(
+            if s.check_daily { 352. } else { 334. },
+            bottom - 8.,
+            16.,
+            16.,
+            8.,
+            WHITE,
+        );
         c.box_fill(20., self.height() - 59., 350., 1., 0., RULE);
         c.text(
             "Quit Tokn",
@@ -1484,6 +1560,8 @@ mod tests {
         assert_eq!(p.hit(342., p.height() - 14.), Action::None);
         p.settings = true;
         assert_eq!(p.hit(32., 28.), Action::Menu);
+        assert_eq!(p.hit(312., Panel::controls_y() + 509.), Action::Update);
+        assert_eq!(p.hit(340., p.height() - 30.), Action::DailyChecks);
         assert_eq!(p.hit(345., 28.), Action::Drag);
         assert_eq!(p.hit(342., Panel::controls_y() + 124.), Action::Startup);
         assert_eq!(p.hit(291., Panel::controls_y() + 167.), Action::Opacity(94));
