@@ -1,10 +1,20 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
 mod canvas;
+#[cfg(target_os = "macos")]
+#[path = "mac_canvas.rs"]
+mod canvas;
 #[cfg(windows)]
 mod desktop;
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+#[path = "mac.rs"]
+mod desktop;
+#[cfg(any(windows, target_os = "macos"))]
 mod panel;
+#[cfg(any(windows, target_os = "macos"))]
+mod quota;
+#[cfg(any(windows, target_os = "macos"))]
+mod settings;
 
 fn main() {
     let roots = tokn::collector::Roots::default();
@@ -17,9 +27,9 @@ fn main() {
         }
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     desktop::run(roots);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     tokn::collector::run(roots, true, |s| {
         println!("{}", s.summary());
         true

@@ -146,3 +146,7 @@ mod tests {
 }
 pub mod collector;
 pub mod usage;
+
+pub mod pricing;
+
+pub mod sync;

@@ -80,6 +80,8 @@ pub struct Session {
     pub active: bool,
     pub total: u64,
     pub days: Days,
+    pub costs: BTreeMap<NaiveDate, crate::pricing::Cost>,
+    pub samples: Vec<Limit>,
     pub limits: Vec<Limit>,
     pub limit_at: i64,
     pub offset: u64,
@@ -110,7 +112,7 @@ fn tokens(u: &Value) -> u64 {
 }
 
 impl Session {
-    fn add(&mut self, when: DateTime<Local>, count: u64) {
+    fn add(&mut self, when: DateTime<Local>, count: u64, usage: &Value, claude: bool) {
         if count == 0 {
             return;
         }
@@ -127,6 +129,10 @@ impl Session {
             .entry(model.to_owned())
             .or_default();
         *slot = slot.saturating_add(count);
+        let rate = crate::pricing::estimate(model, usage, claude, count);
+        let cost = self.costs.entry(when.date_naive()).or_default();
+        cost.usd += rate.usd;
+        cost.covered += rate.covered;
     }
     fn model(&mut self, s: &str) {
         if !s.is_empty() && s != "<synthetic>" && self.model != s {
@@ -169,7 +175,7 @@ impl Session {
                 }
                 self.modern = true;
                 self.model(text(p, "model"));
-                self.add(when, tokens(u));
+                self.add(when, tokens(u), u, false);
                 self.last = self.last.max(at);
                 self.checkpoint = tokens(&p["thread_token_usage"]);
             }
@@ -190,6 +196,24 @@ impl Session {
                     {
                         self.limit_at = at;
                         self.limits = limits(r, at);
+                        if at >= Local::now().timestamp() - 16 * 86400 {
+                            for w in &self.limits {
+                                if self
+                                    .samples
+                                    .iter()
+                                    .rev()
+                                    .take(3)
+                                    .find(|s| s.minutes == w.minutes)
+                                    .is_none_or(|s| {
+                                        s.used != w.used
+                                            || s.reset != w.reset
+                                            || w.observed - s.observed >= 900
+                                    })
+                                {
+                                    self.samples.push(w.clone());
+                                }
+                            }
+                        }
                     }
                     // Recent Codex writes both a per-response record and a counter notification.
                     if self.modern {
@@ -209,7 +233,7 @@ impl Session {
                     self.checkpoint = cumulative;
                     if amount > 0 {
                         self.last = self.last.max(at);
-                        self.add(when, amount)
+                        self.add(when, amount, &info["last_token_usage"], false)
                     }
                 }
                 _ => {}
@@ -279,7 +303,7 @@ impl Session {
         if !id.is_empty() && !self.seen.insert(format!("msg:{id}")) {
             return;
         }
-        self.add(when, count);
+        self.add(when, count, u, true);
     }
 
     fn line(&mut self, agent: Agent, line: &[u8]) {

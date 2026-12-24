@@ -35,7 +35,11 @@ impl Default for Roots {
             claude: path("CLAUDE_CONFIG_DIR", home.join(".claude")),
             data: path(
                 "TOKN_DATA",
-                path("LOCALAPPDATA", home.join(".local/share")).join("Tokn"),
+                if cfg!(target_os = "macos") {
+                    home.join("Library/Application Support/Tokn")
+                } else {
+                    path("LOCALAPPDATA", home.join(".local/share")).join("Tokn")
+                },
             ),
         }
     }
@@ -52,6 +56,7 @@ impl Roots {
 }
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub activity: Vec<NaiveDate>,
     pub agent: Agent,
     pub title: String,
     pub model: String,
@@ -70,9 +75,13 @@ impl Row {
                 .contains(&(now - self.last))
     }
 }
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Snapshot {
+    pub sync: String,
+    pub devices: usize,
     pub days: Days,
+    pub costs: std::collections::BTreeMap<NaiveDate, crate::pricing::Cost>,
+    pub samples: HashMap<Agent, Vec<Limit>>,
     pub rows: Vec<Row>,
     pub limits: Vec<(Agent, Vec<Limit>)>,
     pub pending: usize,
@@ -145,8 +154,14 @@ fn collect(path: &Path, agent: Agent, old: Option<&Entry>) -> io::Result<Entry> 
     let mut f = File::open(path)?;
     let mut session = Session::default();
     if packed(path) {
-        let mut reader = zstd::stream::read::Decoder::new(f)?;
-        reader.window_log_max(27)?;
+        #[cfg(not(target_os = "macos"))]
+        let reader = {
+            let mut reader = zstd::stream::read::Decoder::new(f)?;
+            reader.window_log_max(27)?;
+            reader
+        };
+        #[cfg(target_os = "macos")]
+        let reader = MacFrames::new(f)?;
         session.read(agent, BufReader::with_capacity(128 * 1024, reader), true)?;
     } else {
         if let Some(prev) = old.filter(|p| {
@@ -227,6 +242,36 @@ fn store(c: &Connection, path: &Path, e: &Entry) -> bool {
 }
 fn titles(root: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
+    // Read the local thread list in memory only. Do not copy prompts or titles into sync.
+    if let Ok(files) = fs::read_dir(root) {
+        for entry in files.flatten() {
+            let file = entry.file_name();
+            let name = file.to_string_lossy();
+            if !name.starts_with("state_") || !name.ends_with(".sqlite") {
+                continue;
+            }
+            let Ok(db) = Connection::open_with_flags(
+                entry.path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                continue;
+            };
+            let Ok(mut query) =
+                db.prepare("SELECT id, substr(coalesce(nullif(name,''),title),1,96) FROM threads")
+            else {
+                continue;
+            };
+            if let Ok(rows) =
+                query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (id, title) in rows.flatten() {
+                    if !title.trim().is_empty() {
+                        out.insert(id, title.chars().filter(|c| !c.is_control()).collect());
+                    }
+                }
+            }
+        }
+    }
     if let Ok(data) = fs::read_to_string(root.join("session_index.jsonl")) {
         for l in data.lines() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(l)
@@ -247,6 +292,15 @@ pub fn claude_status(data: &Path, input: impl io::Read) -> io::Result<()> {
     fs::create_dir_all(data)?;
     let path = data.join("claude-limits.json");
     let tmp = data.join(format!("claude-{}.tmp", std::process::id()));
+    let history_path = data.join("claude-history.json");
+    let mut history: Vec<Limit> = fs::read(&history_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    history.retain(|l| l.observed > Local::now().timestamp() - 16 * 86400);
+    history.extend(items.iter().cloned());
+    fs::write(&tmp, serde_json::to_vec(&history)?)?;
+    fs::rename(&tmp, history_path)?;
     fs::write(&tmp, serde_json::to_vec(&items)?)?;
     fs::rename(tmp, path)
 }
@@ -270,7 +324,7 @@ impl Index {
             observing: self.watching,
             ..Default::default()
         };
-        let mut selected = HashMap::new();
+        let mut selected = std::collections::BTreeMap::new();
         for (path, e) in &self.entries {
             let s = &e.session;
             let key = if s.id.is_empty() {
@@ -279,7 +333,7 @@ impl Index {
                 std::borrow::Cow::Borrowed(s.id.as_str())
             };
             // A rollout can briefly exist in both the active and archive directories.
-            let prev = selected.entry((e.agent, key)).or_insert(e);
+            let prev = selected.entry((e.agent.name(), key)).or_insert(e);
             if (s.last, s.total, e.stamp.modified)
                 > (prev.session.last, prev.session.total, prev.stamp.modified)
             {
@@ -299,6 +353,19 @@ impl Index {
                 continue;
             }
             out.totals[usize::from(e.agent == Agent::Claude)] += s.total;
+            if !s.samples.is_empty() {
+                out.samples.entry(e.agent).or_default().extend(
+                    s.samples
+                        .iter()
+                        .filter(|w| w.observed >= now - 16 * 86400)
+                        .cloned(),
+                );
+            }
+            for (day, c) in &s.costs {
+                let sum = out.costs.entry(*day).or_default();
+                sum.usd += c.usd;
+                sum.covered += c.covered;
+            }
             for (day, models) in &s.days {
                 let target = out.days.entry(*day).or_default();
                 for (model, value) in models {
@@ -307,6 +374,7 @@ impl Index {
             }
             let title = self.names.get(&s.id).unwrap_or(&s.title);
             out.rows.push(Row {
+                activity: s.days.keys().copied().collect(),
                 agent: e.agent,
                 title: if title.is_empty() {
                     format!(
@@ -335,6 +403,14 @@ impl Index {
             && !items.is_empty()
         {
             out.limits.push((Agent::Claude, items))
+        }
+        if let Ok(bytes) = fs::read(roots.data.join("claude-history.json"))
+            && let Ok(history) = serde_json::from_slice::<Vec<Limit>>(&bytes)
+        {
+            out.samples.insert(Agent::Claude, history);
+        }
+        for samples in out.samples.values_mut() {
+            samples.sort_by_key(|s| s.observed);
         }
         out
     }
@@ -451,6 +527,24 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
                     .iter()
                     .all(|(_, dir)| !dir.is_dir() || watched.contains(dir));
             }
+            // Restore previously indexed sessions whose source agent has pruned the log.
+            // Never mix caches for different configured roots.
+            if first
+                && let Some(cache) = &index.cache
+                && let Ok(mut q) = cache.prepare("SELECT path FROM files_v1")
+                && let Ok(paths) = q.query_map([], |r| r.get::<_, String>(0))
+            {
+                for path in paths.flatten().map(PathBuf::from) {
+                    if let Some((agent, _)) = folders.iter().find(|(_, dir)| path.starts_with(dir))
+                        && let Some(mut item) = cached(cache, &path, *agent)
+                    {
+                        if !path.is_file() {
+                            Arc::make_mut(&mut item.session).active = false;
+                        }
+                        index.entries.insert(path, item);
+                    }
+                }
+            }
             let mut list = Vec::new();
             for (agent, dir) in &folders {
                 for file in WalkDir::new(dir)
@@ -466,10 +560,6 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
             }
             list.sort_by_key(|(mark, _, _)| std::cmp::Reverse(mark.modified));
             for (mark, path, agent) in list {
-                if first && let Some(e) = index.cache.as_ref().and_then(|c| cached(c, &path, agent))
-                {
-                    index.entries.insert(path.clone(), e);
-                }
                 if index.entries.get(&path).is_some_and(|e| e.stamp == mark)
                     || !index.pending.insert(path.clone())
                 {
@@ -535,5 +625,40 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
             changed = false;
             final_sent = done;
         }
+    }
+}
+#[cfg(target_os = "macos")]
+struct MacFrames(
+    Option<ruzstd::decoding::StreamingDecoder<BufReader<File>, ruzstd::decoding::FrameDecoder>>,
+);
+#[cfg(target_os = "macos")]
+impl MacFrames {
+    fn new(file: File) -> io::Result<Self> {
+        Ok(Self(Some(
+            ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
+                .map_err(io::Error::other)?,
+        )))
+    }
+}
+#[cfg(target_os = "macos")]
+impl io::Read for MacFrames {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::io::BufRead;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(d) = self.0.as_mut() {
+            let n = d.read(buf)?;
+            if n != 0 {
+                return Ok(n);
+            }
+            let mut source = self.0.take().unwrap().into_inner();
+            if source.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            self.0 =
+                Some(ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?);
+        }
+        Ok(0)
     }
 }

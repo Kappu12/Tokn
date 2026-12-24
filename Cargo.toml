@@ -2,15 +2,29 @@
 name = "tokn"
 version = "0.1.0"
 edition = "2024"
+default-run = "tokn"
 publish = false
-description = "Quota pacing for the Tokn desktop usage monitor"
+description = "Local desktop usage and quota monitor for Codex and Claude Code"
 [dependencies]
+blake3 = {version="1",features=["pure"]}
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.3"
+hex = "0.4"
 memchr = "2"
 notify = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 walkdir = "2"
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSObject"] }
+ruzstd = "0.8"
+rusqlite = "0.37"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 zstd = "0.13"
 rusqlite = { version = "0.37", features = ["bundled"] }
 
@@ -18,5 +32,5 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 windows-sys = { version = "0.61", features = [
  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_UI_Shell",
  "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
- "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security"
+ "Win32_System_DataExchange","Win32_System_Memory","Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security"
 ] }

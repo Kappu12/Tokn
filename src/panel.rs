@@ -1,4 +1,5 @@
 use crate::canvas::{Canvas, point};
+use crate::settings::{Period, Settings};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use std::time::Duration;
 use tokn::{FixedWindow, Pace, collector::Snapshot, quota_pace, usage::Limit};
@@ -28,7 +29,10 @@ fn model(s: &str) -> String {
     if s.is_empty() {
         return "Starting…".into();
     }
-    s.replace("gpt-", "GPT-")
+    s.replace("claude-opus-", "Opus ")
+        .replace("claude-sonnet-", "Sonnet ")
+        .replace("claude-haiku-", "Haiku ")
+        .replace("gpt-", "GPT-")
         .replace("claude-", "Claude ")
         .replace("-codex", " Codex")
         .replace("-mini", " mini")
@@ -98,10 +102,19 @@ pub enum Action {
     #[default]
     None,
     Menu,
+    Period(Period),
+    Setting(usize),
+    Address,
+    Secret,
+    Connect,
+    Disconnect,
+    Quit,
     Drag,
     Quota(usize, usize),
     Row(usize),
     Sessions,
+    HistoryPage(bool),
+    HistoryPeriod(Period),
     Models,
     Today,
     Older,
@@ -111,18 +124,24 @@ pub enum Action {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub browsing: bool,
+    pub range: Period,
+    pub history_page: usize,
+    pub config: Settings,
+    pub settings: bool,
+    pub link: tokn::sync::Link,
+    pub message: String,
     pub data: Snapshot,
     pub ready: bool,
     pub focus: Action,
     pub selected: Option<NaiveDate>,
     pub back: usize,
-    pub page: usize,
     pub model_page: usize,
     pub rings: Vec<f32>,
 }
 impl Panel {
     pub fn height(&self) -> f32 {
-        678. + 88. * self.data.limits.len() as f32
+        702. + 88. * self.data.limits.len() as f32
     }
     fn origin(&self) -> f32 {
         self.height() - 559.
@@ -131,36 +150,77 @@ impl Panel {
         self.selected.unwrap_or_else(|| Local::now().date_naive())
     }
     fn models(&self) -> Vec<(&str, u64)> {
-        let mut models: Vec<_> = self
-            .data
-            .days
-            .get(&self.date())
-            .into_iter()
-            .flat_map(|m| m.iter().map(|(k, v)| (k.as_str(), *v)))
-            .collect();
+        let mut totals = std::collections::BTreeMap::new();
+        let today = Local::now().date_naive();
+        for (day, items) in &self.data.days {
+            if self
+                .selected
+                .map_or_else(|| self.config.header.contains(*day, today), |d| *day == d)
+            {
+                for (m, n) in items {
+                    *totals.entry(m.as_str()).or_insert(0u64) += n
+                }
+            }
+        }
+        let mut models: Vec<_> = totals.into_iter().collect();
         models.sort_by_key(|r| std::cmp::Reverse(r.1));
         models
     }
     pub fn hit(&self, x: f32, y: f32) -> Action {
+        if self.settings {
+            return match y as i32 {
+                0..=50 if x > 265. => Action::Menu,
+                0..=50 => Action::Drag,
+                76..=327 => Action::Setting(((y - 76.) / 36.) as usize),
+                370..=413 => Action::Address,
+                415..=461 => Action::Secret,
+                462..=507 => Action::Setting(7),
+                515..=556 if x < 220. => Action::Connect,
+                515..=556 => Action::Disconnect,
+                636..=680 => Action::Quit,
+                _ => Action::None,
+            };
+        }
+        if self.browsing {
+            if y < 50. {
+                return if x > 270. {
+                    Action::Sessions
+                } else {
+                    Action::Drag
+                };
+            }
+            if y < 98. && x >= 150. {
+                return Action::HistoryPeriod(Period::ALL[(((x - 150.) / 73.) as usize).min(2)]);
+            }
+            if y >= self.height() - 67. {
+                return Action::HistoryPage(x > 195.);
+            }
+            return Action::None;
+        }
         if y < 46. {
-            return if x >= 238. {
+            return if x > 338. {
                 Action::Menu
+            } else if x >= 151. {
+                Action::Period(Period::ALL[(((x - 151.) / 60.) as usize).min(2)])
             } else {
                 Action::Drag
             };
         }
+        if y > self.height() - 30. && x > 260. {
+            return Action::Menu;
+        }
         for (i, (_, limits)) in self.data.limits.iter().enumerate() {
-            let top = 119. + i as f32 * 88.;
+            let top = 143. + i as f32 * 88.;
             if (top + 27. ..top + 79.).contains(&y) && (20. ..370.).contains(&x) {
                 return Action::Quota(i, if limits.len() > 1 && x >= 195. { 1 } else { 0 });
             }
         }
         let y = y - self.origin();
-        if (0. ..38.).contains(&y) && x > 215. && self.data.rows.len() > 3 {
+        if (0. ..38.).contains(&y) {
             return Action::Sessions;
         }
         if (37. ..109.).contains(&y) {
-            return Action::Row(self.page * 3 + ((y - 37.) / 24.) as usize);
+            return Action::Row(((y - 37.) / 24.) as usize);
         }
         if (121. ..155.).contains(&y) && x > 215. {
             return Action::Today;
@@ -193,6 +253,69 @@ impl Panel {
     pub fn select(&mut self, action: Action) {
         let today = Local::now().date_naive();
         match action {
+            Action::Period(p) => {
+                self.config.header = p;
+                self.selected = None;
+                self.model_page = 0;
+                self.config.save();
+            }
+            Action::Menu => {
+                self.settings = !self.settings;
+                self.message.clear();
+                self.link = tokn::sync::Link::load();
+                self.focus = Action::None
+            }
+            Action::Setting(i) => {
+                match i {
+                    0 => self.config.floating = !self.config.floating,
+                    1 => {
+                        self.config.opacity = match self.config.opacity {
+                            88 => 94,
+                            94 => 100,
+                            100 => 76,
+                            76 => 82,
+                            _ => 88,
+                        }
+                    }
+                    2 | 3 => {
+                        self.config.lines[i - 2] =
+                            (self.config.lines[i - 2] + 1) % Settings::CHOICES.len()
+                    }
+                    4 if cfg!(target_os = "macos") => self.config.logo = !self.config.logo,
+                    5 if self.config.floating => self.config.hide_icon = !self.config.hide_icon,
+                    6 => self.config.lines.swap(0, 1),
+                    7 => {
+                        self.link.minutes = match self.link.minutes {
+                            5 => 15,
+                            15 => 30,
+                            30 => 60,
+                            _ => 5,
+                        }
+                    }
+                    _ => {}
+                }
+                self.config.save();
+            }
+            Action::Connect => {
+                self.message = if self.link.address.is_empty() || self.link.secret.is_empty() {
+                    "Paste the address and pairing secret.".into()
+                } else if self.link.save().is_ok() {
+                    "Connecting…".into()
+                } else {
+                    "Check server address and 64-digit key.".into()
+                };
+            }
+            Action::Disconnect => {
+                self.link = tokn::sync::Link {
+                    minutes: 15,
+                    ..Default::default()
+                };
+                self.message = if self.link.save().is_ok() {
+                    "Disconnected".into()
+                } else {
+                    "Could not save settings".into()
+                };
+            }
             Action::Day(d) => {
                 self.selected = (d != today).then_some(d);
                 self.model_page = 0
@@ -209,7 +332,22 @@ impl Panel {
                 self.model_page = 0
             }
             Action::Sessions => {
-                self.page = (self.page + 1) % self.data.rows.len().div_ceil(3).max(1)
+                self.browsing = !self.browsing;
+                self.history_page = 0;
+                self.range = Period::Total;
+                self.focus = Action::None;
+            }
+            Action::HistoryPeriod(p) => {
+                self.range = p;
+                self.selected = None;
+                self.history_page = 0;
+            }
+            Action::HistoryPage(next) => {
+                self.history_page = if next {
+                    self.history_page.saturating_add(1)
+                } else {
+                    self.history_page.saturating_sub(1)
+                };
             }
             Action::Models => {
                 self.model_page = (self.model_page + 1) % self.models().len().div_ceil(3).max(1)
@@ -225,49 +363,94 @@ impl Panel {
         self.rings.clear();
         let h = self.height();
         c.background(h);
+        if self.settings {
+            self.preferences(c);
+            return;
+        }
+        if self.browsing {
+            self.session_history(c);
+            return;
+        }
         c.logo(18., 12.);
         c.label("Tokn", 48., 24., 100., 17, true, false, WHITE);
-        c.box_fill(263., 19., 14., 9., 2., DIM);
-        c.box_fill(264., 20., 12., 7., 1., 0xff222732);
-        c.line(270., 28., 270., 30., 1., DIM);
-        c.line(267., 30., 273., 30., 1., DIM);
-        c.end("This device", 352., 24., 76., 12, DIM);
-        c.line(359., 23., 363., 27., 1.4, DIM);
-        c.line(363., 27., 367., 23., 1.4, DIM);
-        c.text("Tokens today", 20., 55., 155., 12, DIM);
-        let n = data.day(today);
-        let previous = data.day(today - Days::new(1));
+        c.box_fill(151., 10., 180., 28., 8., 0xff141820);
+        for (i, p) in Period::ALL.iter().enumerate() {
+            let x = 151. + i as f32 * 60.;
+            let current = self.config.header == *p;
+            if current {
+                c.box_fill(x + 2., 12., 56., 24., 6., 0xff3b414d);
+            }
+            c.label(
+                p.label(),
+                x + [20., 13., 17.][i],
+                24.,
+                47.,
+                12,
+                current,
+                false,
+                if current { WHITE } else { DIM },
+            );
+        }
+        c.text(
+            "⚙",
+            348.,
+            24.,
+            25.,
+            19,
+            if self.focus == Action::Menu {
+                ICE
+            } else {
+                WHITE
+            },
+        );
+        let period = self.config.header;
+        c.text(
+            match period {
+                Period::Day => "Tokens today",
+                Period::Month => "Tokens this month",
+                Period::Total => "Total tokens",
+            },
+            20.,
+            55.,
+            190.,
+            12,
+            DIM,
+        );
+        let (n, cost) = period.total(data);
+        let number = grouped(n);
         c.label(
-            &if self.ready { count(n) } else { "…".into() },
+            if self.ready { &number } else { "…" },
             19.,
-            84.,
-            206.,
-            38,
+            86.,
+            350.,
+            if number.len() > 13 { 32 } else { 37 },
             true,
             false,
             WHITE,
         );
-        if previous > 0 {
-            let delta = 100. * (n as f64 / previous as f64 - 1.);
-            c.label(
-                &format!("{} {delta:+.1}%", if delta >= 0. { "↗" } else { "↘" }),
-                220.,
-                76.,
-                150.,
-                14,
-                true,
-                true,
+        if self.ready {
+            c.text(&format!("{cost} · API estimate"), 20., 120., 227., 12, DIM)
+        }
+        let previous = data.day(today - Days::new(1));
+        if previous > 0 && period == Period::Day {
+            let change = 100. * (n as f64 / previous as f64 - 1.);
+            c.end(
+                &format!("{change:+.1}% vs yesterday"),
+                370.,
+                120.,
+                141.,
+                11,
                 ICE,
             );
-            c.end("vs yesterday", 370., 96., 158., 12, DIM);
         }
+        let mut quota = None;
         let mut tooltip = None;
         for (i, (agent, windows)) in data.limits.iter().enumerate() {
-            let y = 119. + i as f32 * 88.;
-            c.box_fill(20., y, 350., 79., 12., 0xff2a2e36);
+            let y = 143. + i as f32 * 88.;
+            c.box_fill(20., y, 350., 1., 0., RULE);
             c.label(
                 &format!("{} limits", agent.name()),
-                33.,
+                20.,
                 y + 20.,
                 151.,
                 13,
@@ -284,19 +467,19 @@ impl Panel {
                 } else {
                     "Remaining"
                 },
-                357.,
+                370.,
                 y + 20.,
                 175.,
                 12,
                 DIM,
             );
-            let w = if windows.len() == 1 { 324. } else { 152. };
+            let w = if windows.len() == 1 { 350. } else { 165. };
             for (j, l) in windows.iter().take(2).enumerate() {
-                let x = 33. + j as f32 * 172.;
+                let x = 20. + j as f32 * 185.;
                 let (tick, tip) = reading(l, time);
                 let focused = self.focus == Action::Quota(i, j);
                 if focused {
-                    tooltip = Some((y - 85., tip))
+                    quota = Some((y + 77., *agent, l, tip))
                 }
                 c.text(
                     &l.label(),
@@ -345,16 +528,20 @@ impl Panel {
             c.box_fill(20., y + top, 350., 1., 0., RULE)
         }
         c.heading("Sessions", y + 21.);
+        c.text(
+            "History  ›",
+            92.,
+            y + 21.,
+            84.,
+            12,
+            if self.focus == Action::Sessions {
+                WHITE
+            } else {
+                DIM
+            },
+        );
         let running = data.rows.iter().filter(|s| s.running(time)).count();
-        let pages = data.rows.len().div_ceil(3);
-        if self.page >= pages {
-            self.page = 0
-        }
-        let status = if self.page != 0 {
-            format!("Page {} of {pages}  ›", self.page + 1)
-        } else {
-            format!("{running} running{}", if pages > 1 { "   ›" } else { "" })
-        };
+        let status = format!("{running} running");
         c.end(&status, 370., y + 21., 155., 12, ICE);
         if data.rows.is_empty() {
             c.text(
@@ -370,7 +557,7 @@ impl Panel {
                 DIM,
             );
         }
-        for (i, s) in data.rows.iter().skip(3 * self.page).take(3).enumerate() {
+        for (i, s) in data.rows.iter().take(3).enumerate() {
             let cy = y + 49. + 24. * i as f32;
             if s.running(time) {
                 self.rings.push(cy)
@@ -379,7 +566,7 @@ impl Panel {
                 c.line(26.5, cy - 3., 26.5, cy, 1., DIM);
                 c.line(26.5, cy, 29., cy + 1., 1., DIM);
             }
-            let hovered = self.focus == Action::Row(self.page * 3 + i);
+            let hovered = self.focus == Action::Row(i);
             if hovered {
                 tooltip = Some((
                     cy - 94.,
@@ -407,7 +594,11 @@ impl Panel {
         }
         c.heading("Model share", y + 141.);
         let day = self.date();
-        let sum = data.day(day);
+        let sum = if self.selected.is_some() {
+            data.day(day)
+        } else {
+            n
+        };
         let models = self.models();
         let pages = models.len().div_ceil(3);
         let start = if self.model_page < pages {
@@ -420,10 +611,15 @@ impl Panel {
         } else {
             String::new()
         };
-        let date = if day == today {
-            "Today".into()
+        let date = if self.selected.is_none() {
+            match period {
+                Period::Day => "Today",
+                Period::Month => "This month",
+                Period::Total => "All time",
+            }
+            .into()
         } else {
-            format!("{} · {}  ↩ Today", day.format("%b %-d"), count(sum))
+            format!("{} · {}  ↩", day.format("%b %-d"), count(sum))
         };
         c.end(
             &(date + &suffix),
@@ -484,13 +680,26 @@ impl Panel {
             format!("{} files unavailable", data.failed)
         } else if !data.cached {
             "Cache unavailable".into()
+        } else if !data.sync.is_empty() {
+            data.sync.clone()
         } else if data.observing {
             "Live · This device".into()
         } else {
             "Local · Checking for changes".into()
         };
         c.text(&status, 32., y + 545., 230., 11, DIM);
-        c.end("Tokn  0.1", 370., y + 545., 94., 11, DIM);
+        c.end("Settings  ›", 370., y + 545., 94., 12, DIM);
+        if let Some((top, agent, l, tip)) = quota {
+            crate::quota::popup(
+                c,
+                top,
+                agent,
+                l,
+                data.samples.get(&agent).map_or(&[], Vec::as_slice),
+                tip,
+            );
+            self.rings.clear();
+        }
         if let Some((top, lines)) = tooltip {
             c.box_fill(79., top + 3., 292., 81., 11., 0x55000000);
             c.box_fill(78., top, 292., 81., 11., 0xff4b5767);
@@ -518,7 +727,7 @@ impl Panel {
         let info = if let Action::Day(d) = self.focus {
             format!("{} · {}", d.format("%b %-d"), count(data.day(d)))
         } else {
-            format!("{active} active days")
+            format!("{active} active day{}", if active == 1 { "" } else { "s" })
         };
         c.end(&info, 314., y + 270., 175., 12, DIM);
         c.text(
@@ -595,9 +804,13 @@ impl Panel {
         c.trend(&points, top, ICE);
         if let Some(i) = pin {
             let p = points[i];
-            c.line(p.X, top, p.X, top + 67., 1., 0x7790c8ff);
-            c.box_fill(p.X - 4., p.Y - 4., 8., 8., 4., 0xff18191c);
-            c.box_fill(p.X - 3., p.Y - 3., 6., 6., 3., ICE);
+            #[cfg(windows)]
+            let (px, py) = (p.X, p.Y);
+            #[cfg(target_os = "macos")]
+            let (px, py) = (p.x as f32, p.y as f32);
+            c.line(px, top, px, top + 67., 1., 0x7790c8ff);
+            c.box_fill(px - 4., py - 4., 8., 8., 4., 0xff18191c);
+            c.box_fill(px - 3., py - 3., 6., 6., 3., ICE);
         }
         for (i, x) in [(44, 20.), (22, 177.)] {
             c.text(
@@ -610,5 +823,293 @@ impl Panel {
             );
         }
         c.end("Today", 370., y + 501., 80., 11, DIM);
+    }
+}
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',')
+        }
+        out.push(ch)
+    }
+    out
+}
+impl Panel {
+    pub fn paste(&mut self, action: Action, value: String) {
+        let s = value.trim();
+        if action == Action::Secret {
+            if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                self.link.secret = s.into();
+                self.message = "Key ready · Click Connect".into()
+            } else {
+                self.message = "Paste a 64-digit pairing key.".into()
+            }
+        } else if s.len() <= 256 && !s.contains(['@', '?', '#']) && !s.contains(char::is_whitespace)
+        {
+            self.link.address = s.into();
+            self.message.clear();
+        } else {
+            self.message = "Paste a server address without credentials.".into()
+        }
+    }
+    fn preferences(&self, c: &mut Canvas) {
+        let s = self.config;
+        c.label("Settings", 20., 27., 212., 18, true, false, WHITE);
+        c.end("Done", 370., 27., 76., 14, ICE);
+        c.text(
+            if cfg!(windows) {
+                "WINDOWS TRAY · TOOLTIP"
+            } else {
+                "MAC MENU BAR"
+            },
+            20.,
+            61.,
+            300.,
+            11,
+            DIM,
+        );
+        for (i, (label, value)) in [
+            (
+                "Window mode",
+                if s.floating {
+                    "Floating"
+                } else {
+                    "Click away to hide"
+                },
+            ),
+            ("Opacity", &format!("{}%", s.opacity)),
+            ("Top value", Settings::CHOICES[s.lines[0]]),
+            ("Bottom value", Settings::CHOICES[s.lines[1]]),
+            (
+                "Tokn icon",
+                if cfg!(windows) {
+                    "Windows tray"
+                } else if s.logo {
+                    "On"
+                } else {
+                    "Off"
+                },
+            ),
+            (
+                "Keep in bar when floating",
+                if !s.floating {
+                    "Floating only"
+                } else if s.hide_icon {
+                    "No"
+                } else {
+                    "Yes"
+                },
+            ),
+            ("Order", "Swap values"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 94. + i as f32 * 36.;
+            c.text(label, 20., y, 177., 13, WHITE);
+            c.end(
+                value,
+                370.,
+                y,
+                160.,
+                13,
+                if self.focus == Action::Setting(i) {
+                    WHITE
+                } else {
+                    ICE
+                },
+            );
+            c.box_fill(20., y + 18., 350., 1., 0., RULE);
+        }
+        c.heading("Device sync", 348.);
+        c.end("Click fields to paste", 370., 348., 174., 11, DIM);
+        c.text("Server IP or HTTPS URL", 20., 385., 161., 12, DIM);
+        c.end(
+            if self.link.address.is_empty() {
+                "Paste address"
+            } else {
+                &self.link.address
+            },
+            370.,
+            385.,
+            183.,
+            12,
+            ICE,
+        );
+        c.text("Pairing secret", 20., 438., 144., 12, DIM);
+        c.end(
+            if self.link.secret.is_empty() {
+                "Paste secret"
+            } else {
+                "••••••••••••"
+            },
+            370.,
+            438.,
+            158.,
+            12,
+            ICE,
+        );
+        c.text("Sync interval", 20., 486., 143., 13, WHITE);
+        c.end(
+            &format!("{} min", self.link.minutes),
+            370.,
+            486.,
+            110.,
+            13,
+            ICE,
+        );
+        c.box_fill(20., 515., 189., 38., 9., 0xff344661);
+        c.label(
+            "Connect / Sync now",
+            52.,
+            534.,
+            155.,
+            13,
+            true,
+            false,
+            WHITE,
+        );
+        c.end("Disconnect", 352., 534., 124., 13, DIM);
+        let msg = if self.message == "Connecting…" && !self.data.sync.is_empty()
+            || self.message.is_empty()
+        {
+            &self.data.sync
+        } else {
+            &self.message
+        };
+        c.text(
+            if msg.is_empty() { "Local only" } else { msg },
+            20.,
+            577.,
+            350.,
+            12,
+            ICE,
+        );
+        c.text(
+            "Only daily model totals and estimates are shared.",
+            20.,
+            602.,
+            350.,
+            12,
+            DIM,
+        );
+        c.text(
+            "Chat content, titles and credentials stay local.",
+            20.,
+            620.,
+            350.,
+            12,
+            DIM,
+        );
+        c.text("Quit Tokn", 20., 658., 144., 13, WHITE);
+        c.end("Select a value to cycle", 370., 658., 208., 11, DIM);
+    }
+}
+impl Panel {
+    fn session_history(&mut self, c: &mut Canvas) {
+        let today = Local::now().date_naive();
+        let h = self.height();
+        let rows: Vec<_> = self
+            .data
+            .rows
+            .iter()
+            .filter(|s| {
+                if let Some(d) = self.selected {
+                    return s.activity.contains(&d);
+                }
+                self.range == Period::Total
+                    || s.activity.iter().any(|d| self.range.contains(*d, today))
+            })
+            .collect();
+        let per_page = ((h - 174.) / 52.).floor() as usize;
+        let pages = rows.len().div_ceil(per_page).max(1);
+        self.history_page = self.history_page.min(pages - 1);
+        c.label("Session history", 20., 27., 231., 18, true, false, WHITE);
+        c.end("Done", 370., 27., 76., 14, ICE);
+        let title = self
+            .selected
+            .map(|d| d.format("%b %-d, %Y").to_string())
+            .unwrap_or_else(|| format!("{} sessions", grouped(rows.len() as u64)));
+        c.text(&title, 20., 75., 125., 12, DIM);
+        for (j, p) in Period::ALL.iter().enumerate() {
+            let x = 151. + j as f32 * 73.;
+            let on = self.selected.is_none() && *p == self.range;
+            if on {
+                c.box_fill(x, 61., 70., 28., 7., 0xff384456);
+            }
+            c.label(
+                p.label(),
+                x + 17.,
+                75.,
+                52.,
+                12,
+                on,
+                false,
+                if on { WHITE } else { DIM },
+            );
+        }
+        c.text("Last active · this device", 20., 110., 210., 11, DIM);
+        c.end("Session tokens", 370., 110., 120., 11, DIM);
+        if rows.is_empty() {
+            c.text("No local sessions in this range", 20., 160., 348., 13, DIM);
+        }
+        for (i, s) in rows
+            .iter()
+            .skip(self.history_page * per_page)
+            .take(per_page)
+            .enumerate()
+        {
+            let y = 126. + i as f32 * 52.;
+            c.box_fill(20., y, 350., 1., 0., RULE);
+            c.text(&s.title, 20., y + 16., 247., 13, WHITE);
+            c.end(&count(s.total), 370., y + 16., 90., 13, WHITE);
+            c.text(
+                &format!("{} · {}", s.agent.name(), model(&s.model)),
+                20.,
+                y + 36.,
+                200.,
+                11,
+                DIM,
+            );
+            let date = chrono::DateTime::from_timestamp(s.last, 0)
+                .map(|d| {
+                    d.with_timezone(&Local)
+                        .format("%b %-d, %Y %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            c.end(&date, 370., y + 36., 151., 11, DIM);
+        }
+        c.box_fill(20., h - 62., 350., 1., 0., RULE);
+        c.text(
+            "‹  Newer",
+            20.,
+            h - 32.,
+            99.,
+            13,
+            if self.history_page > 0 { ICE } else { DIM },
+        );
+        c.text(
+            &format!("{} / {pages}", self.history_page + 1),
+            164.,
+            h - 32.,
+            108.,
+            12,
+            DIM,
+        );
+        c.end(
+            "Older  ›",
+            370.,
+            h - 32.,
+            99.,
+            13,
+            if self.history_page + 1 < pages {
+                ICE
+            } else {
+                DIM
+            },
+        );
     }
 }

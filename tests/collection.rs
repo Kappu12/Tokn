@@ -79,6 +79,7 @@ fn windows_are_optional() {
     );
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn compressed_and_active_copies_do_not_double_count() {
     let root = std::env::temp_dir().join(format!(
@@ -110,5 +111,47 @@ fn compressed_and_active_copies_do_not_double_count() {
         assert_eq!(got, Some(n));
         fs::write(dir.join("test.jsonl"), data.clone() + &legacy(240)).unwrap();
     }
+    // Restart after the agent has rotated both source files out of its history.
+    fs::remove_file(dir.join("test.jsonl.zst")).unwrap();
+    fs::remove_file(dir.join("test.jsonl")).unwrap();
+    let mut saved = None;
+    run(roots, false, |s| {
+        if s.pending == 0 {
+            saved = Some((s.totals[0], s.rows.len(), s.rows[0].active));
+        }
+        true
+    });
+    assert_eq!(saved, Some((240, 1, false)));
     fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn prices_cached_input_once_and_marks_missing_rates() {
+    use tokn::pricing::estimate;
+    let u = json!({"input_tokens":1000000,"cached_input_tokens":500000,"output_tokens":100000});
+    let price = estimate("gpt-5.5", &u, false, 1100000);
+    assert_eq!(price.usd, 5.75);
+    assert_eq!(price.covered, 1100000);
+    assert_eq!(estimate("novel", &u, false, 1100000).covered, 0);
+    let claude = json!({"input_tokens":1000000,"output_tokens":1000000,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":1000000});
+    assert_eq!(
+        estimate("claude-opus-4-5-20251101", &claude, true, 4000000).usd,
+        36.75
+    );
+}
+#[test]
+fn fork_keeps_its_identity() {
+    let mut s = Session::default();
+    let log = event("session_meta", json!({"id":"child"}))
+        + &event("session_meta", json!({"id":"parent"}))
+        + &event(
+            "token_usage_record",
+            json!({"thread_id":"parent","usage":{"total_tokens":888}}),
+        )
+        + &event(
+            "token_usage_record",
+            json!({"thread_id":"child","usage":{"total_tokens":321}}),
+        );
+    s.read(Agent::Codex, log.as_bytes(), false).unwrap();
+    assert_eq!(s.total, 321);
+    assert_eq!(s.id, "child");
 }

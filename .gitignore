@@ -2,3 +2,13 @@
 *.sqlite*
 .env
 .env.*
+
+/tokn-data/
+*.snapshot
+*.key
+sync.json
+settings.json
+device.id
+*.jsonl
+*.log
+/dist/

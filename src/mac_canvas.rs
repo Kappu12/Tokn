@@ -1,0 +1,152 @@
+//! AppKit drawing in a flipped coordinate system shared with the Windows panel.
+#![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
+use objc2::{class, msg_send, runtime::AnyObject};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+pub type Id = *mut AnyObject;
+pub fn point(x: f32, y: f32) -> NSPoint {
+    NSPoint::new(x as f64, y as f64)
+}
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> NSRect {
+    NSRect::new(point(x, y), NSSize::new(w as f64, h as f64))
+}
+pub struct Canvas;
+unsafe fn color(v: u32) -> Id {
+    let part = |shift: u32| ((v >> shift) & 255) as f64 / 255.;
+    msg_send![class!(NSColor),colorWithSRGBRed:part(16),green:part(8),blue:part(0),alpha:part(24)]
+}
+unsafe fn stroke(path: Id, width: f32, col: u32) {
+    let _: () = msg_send![color(col), setStroke];
+    let _: () = msg_send![path,setLineWidth:width as f64];
+    let _: () = msg_send![path, stroke];
+}
+unsafe fn path() -> Id {
+    msg_send![class!(NSBezierPath), bezierPath]
+}
+impl Canvas {
+    pub fn background(&self, h: f32) {
+        self.box_fill(0., 0., 390., h, 18., 0xff1b1e25);
+    }
+    pub fn box_fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, col: u32) {
+        unsafe {
+            if w <= 0. || h <= 0. {
+                return;
+            }
+            let p: Id = msg_send![class!(NSBezierPath),bezierPathWithRoundedRect:rect(x,y,w,h),xRadius:r as f64,yRadius:r as f64];
+            let _: () = msg_send![color(col), setFill];
+            let _: () = msg_send![p, fill];
+        }
+    }
+    pub fn line(&self, x: f32, y: f32, u: f32, v: f32, width: f32, col: u32) {
+        unsafe {
+            let p = path();
+            let _: () = msg_send![p,moveToPoint:point(x,y)];
+            let _: () = msg_send![p,lineToPoint:point(u,v)];
+            stroke(p, width, col);
+        }
+    }
+    pub fn arc(&self, x: f32, y: f32, d: f32, a: f32, sweep: f32, width: f32, col: u32) {
+        unsafe {
+            let p = path();
+            let _: () = msg_send![p,appendBezierPathWithArcWithCenter:point(x+d/2.,y+d/2.),radius:d as f64/2.,startAngle:a as f64,endAngle:(a+sweep) as f64];
+            stroke(p, width, col);
+        }
+    }
+    pub fn logo(&self, x: f32, y: f32) {
+        self.mark(x, y, 1., 0xfff6f7fa)
+    }
+    pub fn mark(&self, x: f32, y: f32, scale: f32, col: u32) {
+        unsafe {
+            let _: () = msg_send![color(col), setFill];
+            for pts in [
+                [(4., 3.), (23., 3.), (20.5, 7.), (1.5, 7.)],
+                [(9., 9.), (15., 9.), (8., 21.), (2., 21.)],
+                [(17., 9.), (21., 9.), (16.5, 17.), (12.5, 17.)],
+            ] {
+                let p = path();
+                for (i, (u, v)) in pts.into_iter().enumerate() {
+                    let at = point(x + u * scale, y + v * scale);
+                    if i == 0 {
+                        let _: () = msg_send![p,moveToPoint:at];
+                    } else {
+                        let _: () = msg_send![p,lineToPoint:at];
+                    }
+                }
+                let _: () = msg_send![p, closePath];
+                let _: () = msg_send![p, fill];
+            }
+        }
+    }
+    pub fn trend(&self, pts: &[NSPoint], y: f32, col: u32) {
+        unsafe {
+            let p = path();
+            let _: () = msg_send![p,moveToPoint:pts[0]];
+            for ab in pts.windows(2) {
+                let x = (ab[0].x + ab[1].x) / 2.;
+                let _: () = msg_send![p,curveToPoint:ab[1],controlPoint1:NSPoint::new(x,ab[0].y),controlPoint2:NSPoint::new(x,ab[1].y)];
+            }
+            stroke(p, 1.8, col);
+            let _: () = msg_send![p,lineToPoint:point(366.,y+68.)];
+            let _: () = msg_send![p,lineToPoint:point(24.,y+68.)];
+            let _: () = msg_send![color(0x2190c8ff), setFill];
+            let _: () = msg_send![p, fill];
+        }
+    }
+    unsafe fn attrs(size: u8, bold: bool, col: u32) -> Id {
+        let font: Id =
+            msg_send![class!(NSFont),systemFontOfSize:size as f64,weight:if bold{0.3f64}else{0f64}];
+        let attrs: Id = msg_send![class!(NSMutableDictionary), dictionary];
+        let _: () = msg_send![attrs,setObject:font,forKey:&*NSString::from_str("NSFont")];
+        let _: () = msg_send![attrs,setObject:color(col),forKey:&*NSString::from_str("NSColor")];
+        attrs
+    }
+    pub fn measure(s: &str, size: u8) -> f32 {
+        unsafe {
+            let bounds: NSSize = msg_send![&*NSString::from_str(s),sizeWithAttributes:Self::attrs(size,true,0xff000000)];
+            bounds.width.ceil() as f32
+        }
+    }
+    pub fn label(
+        &mut self,
+        s: &str,
+        x: f32,
+        cy: f32,
+        w: f32,
+        size: u8,
+        bold: bool,
+        right: bool,
+        col: u32,
+    ) {
+        unsafe {
+            let attrs = Self::attrs(size, bold, col);
+            let mut text = s.to_string();
+            loop {
+                let t = NSString::from_str(&text);
+                let bounds: NSSize = msg_send![&*t,sizeWithAttributes:attrs];
+                if bounds.width <= w as f64 || text.chars().count() < 2 {
+                    let dx = if right {
+                        x + w - bounds.width as f32
+                    } else {
+                        x
+                    };
+                    let _: () = msg_send![&*t,drawAtPoint:point(dx,cy-bounds.height as f32/2.),withAttributes:attrs];
+                    break;
+                }
+                if text.ends_with('…') {
+                    text.pop();
+                }
+                text.pop();
+                text.push('…');
+            }
+        }
+    }
+    pub fn text(&mut self, s: &str, x: f32, y: f32, w: f32, size: u8, col: u32) {
+        self.label(s, x, y, w, size, false, false, col)
+    }
+    pub fn end(&mut self, s: &str, x: f32, y: f32, w: f32, size: u8, col: u32) {
+        self.label(s, x - w, y, w, size, false, true, col)
+    }
+    pub fn heading(&mut self, s: &str, y: f32) {
+        self.label(s, 20., y, 148., 14, true, false, 0xfff6f7fa)
+    }
+}

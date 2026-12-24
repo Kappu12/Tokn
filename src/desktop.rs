@@ -2,9 +2,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
     canvas::{self, Buffer, Canvas},
-    panel::{Action, Panel, count},
+    panel::{Action, Panel},
 };
-use chrono::Local;
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -12,7 +11,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tokn::collector::{self, Roots, Snapshot};
+use tokn::collector::{Roots, Snapshot};
+use windows_sys::Win32::System::{DataExchange::*, Memory::*};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -47,6 +47,9 @@ struct Window {
     motion: bool,
     animated: bool,
     taskbar: u32,
+    dismissed: Option<Instant>,
+    in_menu: bool,
+    in_tray: bool,
 }
 thread_local! {static APP:RefCell<Option<Window>>=const{RefCell::new(None)};}
 fn with<T>(f: impl FnOnce(&mut Window) -> T) -> T {
@@ -111,7 +114,42 @@ unsafe fn layout(hwnd: HWND, anchor: bool) {
     }
     refresh(hwnd);
 }
+unsafe fn clipboard(hwnd: HWND) -> String {
+    if OpenClipboard(hwnd) == 0 {
+        return String::new();
+    }
+    let h = GetClipboardData(13);
+    let mut value = String::new();
+    if !h.is_null() {
+        let ptr = GlobalLock(h) as *const u16;
+        if !ptr.is_null() {
+            let units = std::slice::from_raw_parts(ptr, (GlobalSize(h) / 2).min(512));
+            let n = units.iter().position(|v| *v == 0).unwrap_or(units.len());
+            value = String::from_utf16_lossy(&units[..n]);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    value
+}
+unsafe fn appearance(hwnd: HWND) {
+    let (config, tray, present) = with(|app| (app.panel.config, app.notify, app.in_tray));
+    SetLayeredWindowAttributes(
+        hwnd,
+        0,
+        (config.opacity as f32 * 2.55).round() as u8,
+        LWA_ALPHA,
+    );
+    if config.icon_visible() != present {
+        let ok = Shell_NotifyIconW(if present { NIM_DELETE } else { NIM_ADD }, &tray) != 0;
+        with(|app| app.in_tray = !present && ok);
+    }
+}
 unsafe fn hide(hwnd: HWND) {
+    if !with(|a| a.in_tray) {
+        return;
+    }
+
     ShowWindow(hwnd, SW_HIDE);
     KillTimer(hwnd, ANIMATE);
     KillTimer(hwnd, CLOCK);
@@ -195,11 +233,13 @@ unsafe fn tray_menu(hwnd: HWND) {
             w!("Show Tokn")
         },
     );
+    AppendMenuW(menu, MF_STRING, 4, w!("Settings…"));
     AppendMenuW(menu, MF_STRING, 2, w!("Back to today"));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, 3, w!("Quit Tokn"));
     let p = cursor();
     SetForegroundWindow(hwnd);
+    with(|a| a.in_menu = true);
     let action = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -209,6 +249,7 @@ unsafe fn tray_menu(hwnd: HWND) {
         hwnd,
         null(),
     );
+    with(|a| a.in_menu = false);
     DestroyMenu(menu);
     match action {
         1 if visible => hide(hwnd),
@@ -216,7 +257,17 @@ unsafe fn tray_menu(hwnd: HWND) {
         2 => {
             with(|a| {
                 a.panel.select(Action::Today);
-                a.panel.page = 0;
+                a.panel.browsing = false;
+                a.panel.settings = false;
+                a.panel.config.header = crate::settings::Period::Day;
+            });
+            reveal(hwnd, true)
+        }
+        4 => {
+            with(|a| {
+                if !a.panel.settings {
+                    a.panel.select(Action::Menu)
+                }
             });
             reveal(hwnd, true)
         }
@@ -254,8 +305,19 @@ unsafe fn update(hwnd: HWND) {
         app.panel.height() != height
     });
     let tray = with(|app| {
-        let n = app.panel.data.day(Local::now().date_naive());
-        let tip = wide(&format!("Tokn · {} tokens today", count(n)));
+        let labels = app.panel.config.bar(&app.panel.data);
+        let mut lines = vec!["Tokn".to_owned()];
+        for (i, s) in labels.iter().enumerate() {
+            if !s.is_empty() {
+                lines.push(format!(
+                    "{} · {}",
+                    crate::settings::Settings::CHOICES[app.panel.config.lines[i]],
+                    s
+                ));
+            }
+        }
+        let tip = wide(&lines.join("\n"));
+        app.notify.szTip.fill(0);
         app.notify.szTip[..tip.len()].copy_from_slice(&tip);
         app.notify
     });
@@ -284,6 +346,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_ERASEBKGND => return 1,
         WM_PAINT => paint(hwnd),
+        WM_ACTIVATE
+            if wp as u16 == WA_INACTIVE as u16
+                && with(|a| !a.in_menu && !a.panel.config.floating && !a.panel.settings) =>
+        {
+            with(|a| a.dismissed = Some(Instant::now()));
+            hide(hwnd)
+        }
         WM_CLOSE => hide(hwnd),
         WM_DESTROY => {
             let tray = with(|a| a.notify);
@@ -301,6 +370,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         SHOW => reveal(hwnd, true),
         TRAY => match lp as u32 {
             WM_LBUTTONUP => {
+                if with(|a| {
+                    a.dismissed
+                        .take()
+                        .is_some_and(|t| t.elapsed().as_millis() < 240)
+                }) {
+                    return 0;
+                }
                 if IsWindowVisible(hwnd) != 0 {
                     hide(hwnd)
                 } else {
@@ -332,6 +408,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             focus(hwnd, hit(lp));
         }
         WM_MOUSELEAVE => focus(hwnd, Action::None),
+        WM_MOUSEWHEEL if with(|a| a.panel.browsing) => {
+            with(|a| a.panel.select(Action::HistoryPage(((wp >> 16) as i16) < 0)));
+            refresh(hwnd)
+        }
         WM_RBUTTONUP => tray_menu(hwnd),
         WM_LBUTTONDOWN if hit(lp) == Action::Drag => {
             ReleaseCapture();
@@ -339,10 +419,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_LBUTTONUP => {
             let action = hit(lp);
-            if action == Action::Menu {
-                tray_menu(hwnd)
+            if action == Action::Quit {
+                DestroyWindow(hwnd);
             } else {
-                with(|a| a.panel.select(action));
+                if matches!(action, Action::Address | Action::Secret) {
+                    let s = clipboard(hwnd);
+                    with(|a| a.panel.paste(action, s));
+                } else {
+                    with(|a| a.panel.select(action));
+                }
+                if matches!(action, Action::Setting(_) | Action::Menu) {
+                    appearance(hwnd);
+                    update(hwnd);
+                }
                 refresh(hwnd);
             }
         }
@@ -375,7 +464,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             VK_LEFT | VK_RIGHT | VK_HOME => {
                 with(|app| {
                     let p = &mut app.panel;
-                    let today = Local::now().date_naive();
+                    let today = chrono::Local::now().date_naive();
                     let day = p.selected.unwrap_or(today);
                     let offset = if wp as u16 == VK_LEFT { 1 } else { -1 };
                     let days = if wp as u16 == VK_HOME {
@@ -392,7 +481,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         },
         m if m == with(|a| a.taskbar) => {
             let tray = with(|a| a.notify);
-            Shell_NotifyIconW(NIM_ADD, &tray);
+            if with(|a| a.panel.config.icon_visible()) {
+                Shell_NotifyIconW(NIM_ADD, &tray);
+            }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -427,7 +518,7 @@ pub fn run(roots: Roots) {
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             name,
             w!("Tokn"),
             WS_POPUP,
@@ -456,7 +547,12 @@ pub fn run(roots: Roots) {
         let inbox = Inbox::default();
         let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
         APP.set(Some(Window {
-            panel: Panel::default(),
+            panel: Panel {
+                config: crate::settings::Settings::load(),
+                ..Default::default()
+            },
+            in_menu: false,
+            in_tray: false,
             inbox: inbox.clone(),
             notify,
             frame: None,
@@ -467,15 +563,20 @@ pub fn run(roots: Roots) {
             motion: true,
             animated: false,
             taskbar,
+            dismissed: None,
         }));
         motion();
-        let has_tray = Shell_NotifyIconW(NIM_ADD, &notify) != 0;
-        if !has_tray || !std::env::args_os().any(|a| a == "--tray") {
+        appearance(hwnd);
+        let has_tray = with(|a| a.in_tray);
+        if !has_tray
+            || with(|a| a.panel.config.floating)
+            || std::env::args_os().any(|a| a == "--show")
+        {
             reveal(hwnd, false)
         }
         let target = hwnd as usize;
         std::thread::spawn(move || {
-            collector::run(roots, true, |snapshot| {
+            tokn::sync::monitor(roots, move |snapshot| {
                 if let Ok(mut slot) = inbox.lock() {
                     *slot = Some(snapshot);
                 }
