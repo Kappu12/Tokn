@@ -30,6 +30,8 @@ Tokn reads local session logs. You don't need a server or an API key.
 
 **Windows x64** — [Download Tokn](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-windows-x86_64.exe) and run it from a folder you can write to. Click the Tokn icon near the clock to open the dashboard. It may be under **^**.
 
+**macOS** — Download the [Apple Silicon ZIP](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-macos-aarch64.zip) or [Intel ZIP](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-macos-x86_64.zip). Unzip it, move **Tokn.app** to Applications, and open it. The app is ad-hoc signed and has not been notarized by Apple.
+
 For other platforms, check the [latest release](https://github.com/Kappu12/Tokn/releases/latest) for a matching build or build from source below.
 
 ### Build from source
@@ -58,7 +60,7 @@ sh scripts/build-macos.sh
 open dist/Tokn.app
 ```
 
-The script creates a locally signed menu bar app. The Apple Silicon build has been type-checked on Windows and still needs testing on Mac hardware.
+The script creates a locally signed menu bar app.
 
 ## Dashboard
 

@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "tokn"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chacha20poly1305",
