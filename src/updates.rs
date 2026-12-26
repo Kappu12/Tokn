@@ -243,7 +243,7 @@ fn install_from(p: &Package, reader: impl Read) -> Result<()> {
         verify(p, reader, &mut file)?;
     }
     let result = replace(&target, &path, stage.path());
-    if result.is_err() && !target.exists() {
+    if result.is_err() && (!target.exists() || stage.path().join("previous.app").exists()) {
         // If a file lock even prevented rollback, preserve the original.
         let _ = stage.keep();
     }
@@ -305,24 +305,51 @@ fn replace(target: &Path, download: &Path, stage: &Path) -> Result<()> {
     {
         return Err("App verification failed");
     }
-    let backup = stage.join("previous.app");
-    fs::rename(target, &backup).map_err(|_| "Cannot replace app")?;
-    if fs::rename(&app, target).is_err() {
-        if fs::rename(&backup, target).is_err() {
+    install_bundle(target, &app, &stage.join("previous.app"), relaunch)
+}
+
+#[cfg(target_os = "macos")]
+fn install_bundle(
+    target: &Path,
+    app: &Path,
+    backup: &Path,
+    launch: impl FnOnce(&Path) -> bool,
+) -> Result<()> {
+    fs::rename(target, backup).map_err(|_| "Cannot replace app")?;
+    if fs::rename(app, target).is_err() {
+        if fs::rename(backup, target).is_err() {
             return Err("Could not restore app");
         }
         return Err("Update failed");
     }
-    if Command::new(target.join("Contents/MacOS/Tokn"))
-        .arg("--after-update")
-        .spawn()
-        .is_err()
-    {
-        let _ = fs::rename(target, &app);
-        let _ = fs::rename(&backup, target);
+    // A login agent's process group is torn down when the old instance exits.
+    // Let Launch Services own the new instance and wait for the launch request
+    // to succeed before telling the old instance to quit.
+    if !launch(target) {
+        fs::rename(target, app).map_err(|_| "Cannot move failed update")?;
+        fs::rename(backup, target).map_err(|_| "Could not restore app")?;
         return Err("Could not start update");
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn relaunch(target: &Path) -> bool {
+    let mut open = Command::new("/usr/bin/open");
+    open.arg("-n");
+    // Launch Services doesn't inherit custom log and data directories.
+    for key in ["TOKN_DATA", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
+            let mut assignment = std::ffi::OsString::from(key);
+            assignment.push("=");
+            assignment.push(value);
+            open.arg("--env").arg(assignment);
+        }
+    }
+    open.arg(target)
+        .args(["--args", "--after-update", "--show"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub fn start(wake: impl Fn(bool) + Send + 'static) {
@@ -405,6 +432,28 @@ pub fn start(wake: impl Fn(bool) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_relaunch_restores_the_installed_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Tokn.app");
+        let app = dir.path().join("new.app");
+        let backup = dir.path().join("previous.app");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&app).unwrap();
+        fs::write(target.join("old"), b"").unwrap();
+        fs::write(app.join("new"), b"").unwrap();
+        let result = install_bundle(&target, &app, &backup, |path| {
+            assert_eq!(path, target);
+            assert!(path.join("new").exists());
+            false
+        });
+        assert_eq!(result, Err("Could not start update"));
+        assert!(target.join("old").exists());
+        assert!(app.join("new").exists());
+        assert!(!backup.exists());
+    }
+
     fn release(tag: &str) -> Release {
         let name = artifact();
         let asset = Asset {
