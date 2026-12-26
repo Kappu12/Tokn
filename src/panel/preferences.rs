@@ -294,6 +294,15 @@ fn glyph(c: &Canvas, action: Action, x: f32, y: f32, color: u32) {
 
 impl Panel {
     pub(super) fn preferences_hit(&self, x: f32, y: f32) -> Action {
+        // The preview rows are pointer shortcuts for the two line selectors.
+        // Keep only the selectors in the keyboard tab order.
+        if MAC_EDITOR
+            && matches!(self.page, Page::Tray(_))
+            && (80. ..364.).contains(&x)
+            && (105. ..153.).contains(&y)
+        {
+            return Action::EditLine(usize::from(y >= 129.));
+        }
         if let Some(t) = Layout::new(self.height())
             .controls(self)
             .iter()
@@ -892,6 +901,21 @@ mod tests {
         p.config = legacy;
         assert!(!p.settings_actions().contains(&Action::Opacity(94)));
         assert_eq!(p.config.opacity, 94);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn preview_values_and_labels_select_the_same_line_even_when_hidden() {
+        let mut p = panel();
+        p.config.lines = [0, 2];
+        p.select(Action::TrayOptions);
+        for x in [100., 320.] {
+            assert_eq!(p.hit(x, 117.), Action::EditLine(0));
+            assert_eq!(p.hit(x, 141.), Action::EditLine(1));
+        }
+        assert_eq!(p.hit(50., 129.), Action::Logo);
+        p.select(Action::Menu);
+        assert_eq!(p.hit(100., 117.), Action::Floating);
     }
 
     #[test]

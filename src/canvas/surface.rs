@@ -154,6 +154,22 @@ impl Frost {
 mod tests {
     use super::*;
     #[test]
+    fn lowering_opacity_uses_the_original_sample_after_an_opaque_frame() {
+        let frost = Frost {
+            width: 2,
+            height: 2,
+            colors: vec![0xffffffff; 4],
+        };
+        let mut pixels = vec![0; 8 * 8];
+        let mut opaque = pixels.clone();
+        render(&mut opaque, 8, 100, None);
+        render(&mut pixels, 8, 100, Some(&frost));
+        assert_eq!(pixels, opaque);
+        render(&mut pixels, 8, 75, Some(&frost));
+        assert!(pixels.iter().zip(opaque).all(|(&p, original)| p > original));
+    }
+
+    #[test]
     fn dark_ramp_keeps_fractional_steps_at_125_percent() {
         let (width, height) = (488, 948);
         let frost = Frost {

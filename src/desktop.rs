@@ -157,11 +157,9 @@ unsafe fn layout(hwnd: HWND, opening: bool) {
         app.frame = None;
     });
     if opening && IsWindowVisible(hwnd) == 0 {
-        let frost = if with(|a| a.panel.config.opacity < 100) {
-            canvas::Frost::sample(x, y, width, height)
-        } else {
-            None
-        };
+        // Sample before showing the window even at 100%. The user can lower
+        // opacity while it is open, when sampling would capture Tokn itself.
+        let frost = canvas::Frost::sample(x, y, width, height);
         with(|a| a.background = canvas::Backdrop::new(frost));
     }
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);

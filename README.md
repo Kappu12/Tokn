@@ -162,7 +162,7 @@ Open **Settings** with the gear. Enable **Floating window** to keep the panel op
 
 Move the app to its permanent folder before enabling **Start with Windows** or **Start with macOS**. This option saves the current executable path and opens Tokn when you sign in.
 
-On macOS, click the logo in the menu bar preview to toggle it. Select the top or bottom value to change or hide its metric. Click a row label to restore a hidden value. A single visible value appears larger. If both are hidden, the logo stays visible.
+Choose **Top line** or **Bottom line**, then pick a metric or **Off**. On macOS, you can also click a row in the menu bar preview to select that line, or click the logo to toggle it. A single visible value appears larger. If both lines are off, the logo stays visible.
 
 </details>
 
