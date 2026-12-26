@@ -1,12 +1,13 @@
 //! Small GDI+ drawing surface. All GDI resources live on the window thread.
 #![allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-use std::{
-    collections::HashMap,
-    ptr::{null, null_mut},
-};
+use std::{collections::HashMap, ptr::null_mut};
 use windows_sys::Win32::{
     Graphics::{Gdi::*, GdiPlus::*},
-    UI::WindowsAndMessaging::HICON,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi},
+        WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXSMICON},
+    },
 };
 
 pub type Color = u32;
@@ -23,7 +24,6 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> RectF {
 }
 pub struct Canvas {
     g: *mut GpGraphics,
-    frosted: bool,
     format: *mut GpStringFormat,
     fonts: HashMap<(u8, bool), *mut GpFont>,
 }
@@ -88,34 +88,13 @@ impl Canvas {
         GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
         Self {
             g,
-            frosted: false,
             format,
             fonts: HashMap::new(),
         }
     }
-    pub fn background(&self, h: f32, opacity: u8) {
+    pub fn background(&self, h: f32, _opacity: u8) {
+        // The panel surface was already composited into the DIB at device resolution.
         unsafe {
-            let alpha = if self.frosted {
-                (opacity as u32 * 255 + 50) / 100
-            } else {
-                255
-            } << 24;
-            GdipFillRectangle(
-                self.g,
-                gradient(0., h, alpha | 0x29313e, alpha | 0x151820).0,
-                -1.,
-                -1.,
-                392.,
-                h + 2.,
-            );
-            GdipFillRectangle(
-                self.g,
-                gradient(0., 185., 0x16b8d5fa, 0x00b8d5fa).0,
-                0.,
-                0.,
-                390.,
-                184.,
-            );
             let mut path = null_mut();
             GdipCreatePath(FillModeWinding, &mut path);
             for (x, y, angle) in [
@@ -172,6 +151,11 @@ impl Canvas {
             GdipDrawArc(self.g, pen(color, width).0, x, y, d, d, angle, sweep);
         }
     }
+    pub fn polygon(&self, points: &[PointF], color: Color) {
+        unsafe {
+            GdipFillPolygon2(self.g, solid(color).0, points.as_ptr(), points.len() as i32);
+        }
+    }
     pub fn logo(&self, x: f32, y: f32) {
         for points in [
             [(4., 3.), (23., 3.), (20.5, 7.), (1.5, 7.)],
@@ -179,9 +163,7 @@ impl Canvas {
             [(17., 9.), (21., 9.), (16.5, 17.), (12.5, 17.)],
         ] {
             let p = points.map(|(u, v)| point(x + u, y + v));
-            unsafe {
-                GdipFillPolygon2(self.g, solid(0xfff6f7fa).0, p.as_ptr(), 4);
-            }
+            self.polygon(&p, 0xfff6f7fa);
         }
     }
     pub fn trend(&self, points: &[PointF], y: f32, color: Color) {
@@ -219,11 +201,21 @@ impl Canvas {
         right: bool,
         color: Color,
     ) {
-        if s.is_empty() || w <= 0. {
-            return;
-        }
+        let align = if right {
+            StringAlignmentFar
+        } else {
+            StringAlignmentNear
+        };
+        self.draw_label(s, x, cy, w, size, bold, align, color);
+    }
+
+    pub fn center(&mut self, s: &str, x: f32, cy: f32, w: f32, size: u8, bold: bool, color: Color) {
+        self.draw_label(s, x, cy, w, size, bold, StringAlignmentCenter, color);
+    }
+
+    fn font(&mut self, size: u8, bold: bool) -> *mut GpFont {
         unsafe {
-            let font = *self.fonts.entry((size, bold)).or_insert_with(|| {
+            *self.fonts.entry((size, bold)).or_insert_with(|| {
                 let mut family = null_mut();
                 let mut font = null_mut();
                 let face = if bold {
@@ -237,18 +229,55 @@ impl Canvas {
                 GdipCreateFont(family, size as f32, FontStyleRegular, UnitPixel, &mut font);
                 GdipDeleteFontFamily(family);
                 font
-            });
+            })
+        }
+    }
+
+    pub fn text_width(&mut self, s: &str, size: u8, bold: bool) -> f32 {
+        if s.is_empty() {
+            return 0.;
+        }
+        let data: Vec<u16> = s.encode_utf16().collect();
+        let mut bounds = rect(0., 0., 0., 0.);
+        let font = self.font(size, bold);
+        unsafe {
+            GdipSetStringFormatAlign(self.format, StringAlignmentNear);
+            GdipMeasureString(
+                self.g,
+                data.as_ptr(),
+                data.len() as i32,
+                font,
+                &rect(0., 0., 0., 0.),
+                self.format,
+                &mut bounds,
+                null_mut(),
+                null_mut(),
+            );
+        }
+        // draw_label supplies GDI+'s one-sixth em padding on each side.
+        (bounds.Width - size as f32 / 3.).max(0.).ceil()
+    }
+
+    fn draw_label(
+        &mut self,
+        s: &str,
+        x: f32,
+        cy: f32,
+        w: f32,
+        size: u8,
+        bold: bool,
+        align: StringAlignment,
+        color: Color,
+    ) {
+        if s.is_empty() || w <= 0. {
+            return;
+        }
+        unsafe {
+            let font = self.font(size, bold);
             let data: Vec<u16> = s.encode_utf16().collect();
             let h = size as f32 * 1.7;
             let pad = size as f32 / 6.;
-            GdipSetStringFormatAlign(
-                self.format,
-                if right {
-                    StringAlignmentFar
-                } else {
-                    StringAlignmentNear
-                },
-            );
+            GdipSetStringFormatAlign(self.format, align);
             GdipDrawString(
                 self.g,
                 data.as_ptr(),
@@ -282,18 +311,33 @@ impl Drop for Canvas {
     }
 }
 pub unsafe fn icon() -> HICON {
-    let mut bitmap = null_mut();
-    GdipCreateBitmapFromScan0(48, 48, 0, 0x26200a, null(), &mut bitmap);
-    let mut g = null_mut();
-    GdipGetImageGraphicsContext(bitmap.cast(), &mut g);
-    let c = Canvas::from_graphics(g, 2.);
-    c.box_fill(0., 0., 24., 24., 5., 0xff1d2330);
-    c.logo(0., 0.);
-    drop(c);
-    let mut icon = null_mut();
-    GdipCreateHICONFromBitmap(bitmap, &mut icon);
-    GdipDisposeImage(bitmap.cast());
-    icon
+    // Load the small icon for the taskbar DPI, independent of the panel's zoom.
+    icon_at_size(GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()))
+}
+
+unsafe fn icon_at_size(size: i32) -> HICON {
+    // Omit LR_SHARED because the tray owns and destroys the returned handle.
+    LoadImageW(
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::without_provenance(1), // MAKEINTRESOURCEW(1) from assets/tokn.rc
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR,
+    )
+}
+
+#[test]
+fn executable_supplies_tray_and_shell_icons() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+    unsafe {
+        for size in [16, 20, 24, 32, 48, 64, 128, 256] {
+            let handle = icon_at_size(size);
+            assert!(!handle.is_null(), "missing {size}px Windows icon");
+            assert_ne!(DestroyIcon(handle), 0);
+        }
+    }
 }
 
 pub struct Buffer {
@@ -342,71 +386,5 @@ impl Drop for Buffer {
     }
 }
 
-// Sample only the panel footprint when opening. GDI downsamples directly
-// into a tiny color grid; there is no full-resolution desktop bitmap.
-pub struct Frost {
-    colors: Vec<u32>,
-    width: i32,
-    height: i32,
-}
-impl Frost {
-    pub unsafe fn sample(x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
-        let screen = GetDC(null_mut());
-        if screen.is_null() {
-            return None;
-        }
-        let width = 24;
-        let height = (h * width / w.max(1)).clamp(16, 60);
-        let grid = Buffer::new(screen, width, height);
-        SetStretchBltMode(grid.dc, HALFTONE);
-        SetBrushOrgEx(grid.dc, 0, 0, null_mut());
-        let ok = StretchBlt(grid.dc, 0, 0, width, height, screen, x, y, w, h, SRCCOPY);
-        ReleaseDC(null_mut(), screen);
-        if ok == 0 || grid.bits.is_null() {
-            return None;
-        }
-        GdiFlush();
-        let data = std::slice::from_raw_parts(grid.bits, (width * height) as usize);
-        let mut colors = vec![0u32; data.len()];
-        // Binomial weights in both axes soften the already averaged cells.
-        let weights = [1u32, 4, 6, 4, 1];
-        for row in 0..height {
-            for col in 0..width {
-                let mut rgb = [0u32; 3];
-                for (j, wy) in weights.iter().enumerate() {
-                    let sy = (row + j as i32 - 2).clamp(0, height - 1);
-                    for (i, wx) in weights.iter().enumerate() {
-                        let sx = (col + i as i32 - 2).clamp(0, width - 1);
-                        let px = data[(sy * width + sx) as usize];
-                        for (k, v) in rgb.iter_mut().enumerate() {
-                            *v += ((px >> (8 * k)) & 255) * wx * wy;
-                        }
-                    }
-                }
-                colors[(row * width + col) as usize] =
-                    0xff000000 | ((rgb[2] >> 8) << 16) | ((rgb[1] >> 8) << 8) | (rgb[0] >> 8);
-            }
-        }
-        Some(Self {
-            colors,
-            width,
-            height,
-        })
-    }
-    pub unsafe fn paint(&mut self, c: &mut Canvas, h: f32) {
-        let mut img = null_mut();
-        if GdipCreateBitmapFromScan0(
-            self.width,
-            self.height,
-            self.width * 4,
-            0x26200a,
-            self.colors.as_mut_ptr().cast(),
-            &mut img,
-        ) == 0
-        {
-            GdipSetInterpolationMode(c.g, InterpolationModeBilinear);
-            c.frosted = GdipDrawImageRect(c.g, img.cast(), -12., -12., 414., h + 24.) == 0;
-            GdipDisposeImage(img.cast());
-        }
-    }
-}
+mod surface;
+pub use surface::{Backdrop, Frost};

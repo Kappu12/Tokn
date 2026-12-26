@@ -30,6 +30,8 @@ Tokn reads local session logs. You don't need a server or an API key.
 
 **Windows x64** — [Download Tokn](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-windows-x86_64.exe) and run it from a folder you can write to. Click the Tokn icon near the clock to open the dashboard. It may be under **^**.
 
+**macOS** — Download the [Apple Silicon ZIP](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-macos-aarch64.zip) or [Intel ZIP](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-macos-x86_64.zip). Unzip it, move **Tokn.app** to Applications, and open it. The app is ad-hoc signed and has not been notarized by Apple.
+
 For other platforms, check the [latest release](https://github.com/Kappu12/Tokn/releases/latest) for a matching build or build from source below.
 
 ### Build from source
@@ -58,7 +60,7 @@ sh scripts/build-macos.sh
 open dist/Tokn.app
 ```
 
-The script creates a locally signed menu bar app. The Apple Silicon build has been type-checked on Windows and still needs testing on Mac hardware.
+The script creates a locally signed menu bar app.
 
 ## Dashboard
 
@@ -68,7 +70,7 @@ Tokn indexes local sessions on first launch, including archived and compressed C
 | :--- | :--- |
 | **Tokens** | Choose **Day**, **Month** or **Total** to see token counts and estimated API costs. Month starts on the first of the current month. |
 | **Limits** | Hover over a quota bar for your pace, reset time and 14 days of usage. |
-| **Sessions** | Open **Show all** to filter sessions by date. A spinning ring marks a running session and a clock marks an idle one. Each row shows the full session total on this device. |
+| **Sessions** | Open **Show all** to filter sessions by date. A ring marks a running session. Hover over a row to see the full title and exact token count. Each row shows the full session total on this device. |
 | **Model share** | Select a date in the calendar or chart to see which models used the most tokens that day. |
 | **Activity** | Browse the calendar or hover over the 45-day trend to compare daily counts. |
 
@@ -97,7 +99,7 @@ An optional self-hosted server combines daily totals across computers. Each devi
 
 1. Build the server with `cargo build --release --locked --bin tokn-server`. Linux builds also need a C compiler, pkg-config and OpenSSL development headers.
 2. Copy the server from `target/release` to a private, persistent folder. From that folder run `.\tokn-server.exe --lan` on Windows or `./tokn-server --lan` on macOS or Linux.
-3. Keep the server running. In each app, open **Settings → Device sync**. Copy the server's private IP and click **Paste address**. Copy the pairing secret from the terminal and click **Paste secret**.
+3. Keep the server running. In each app, open **Settings → Device sync**. Copy the server's private IP and click the **Server address** field to paste it. Copy the pairing secret from the terminal and click the **Pairing key** field.
 4. Choose an interval and click **Connect**. Once indexing finishes, Tokn syncs at startup and every 15 minutes by default. Choose 5, 15, 30 or 60 minutes, or click **Sync now**.
 
 **Count each log once.** Devices add their totals together. Indexing the same copied logs on two paired computers counts that usage twice.
@@ -158,9 +160,11 @@ Tokn includes only usage with a known rate and token breakdown. It hides the est
 <details>
 <summary><strong>Can I keep the panel open or launch it at login?</strong></summary>
 
-Open **Settings** with the gear. Enable **Floating window** to keep the panel open when you click away. You can also adjust opacity and icon visibility. Move the app to its permanent folder before enabling **Launch at login**, which saves the current executable path.
+Open **Settings** with the gear. Enable **Floating window** to keep the panel open when you click away. Choose an opacity from 75% to 100% in 5% steps. Use **Tray tooltip** on Windows or **Menu bar** on macOS to pick the two metrics shown there.
 
-On macOS, click the logo in the menu bar preview to toggle it. Select the top or bottom value to change or hide its metric. Click a row label to restore a hidden value. A single visible value appears larger. If both are hidden, the logo stays visible.
+Move the app to its permanent folder before enabling **Start with Windows** or **Start with macOS**. This option saves the current executable path and opens Tokn when you sign in.
+
+Choose **Top line** or **Bottom line**, then pick a metric or **Off**. On macOS, you can also click a row in the menu bar preview to select that line, or click the logo to toggle it. A single visible value appears larger. If both lines are off, the logo stays visible.
 
 </details>
 

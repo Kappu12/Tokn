@@ -30,37 +30,47 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const TRAY: u32 = WM_APP + 1;
 const UPDATED: u32 = WM_APP + 2;
 const SHOW: u32 = WM_APP + 3;
+const REFLOW: u32 = WM_APP + 4;
 const RELEASE: u32 = WM_APP + 5;
 const ANIMATE: usize = 1;
 const CLOCK: usize = 2;
 const TRANSITION: usize = 3;
-const WIDTH: f32 = 390.;
+const FADE: usize = 4;
+const DEACTIVATE: usize = 5;
+mod placement;
+mod tray;
+use placement::Anchor;
 type Inbox = Arc<Mutex<Option<Snapshot>>>;
 
 struct Window {
     panel: Panel,
     inbox: Inbox,
     notify: NOTIFYICONDATAW,
+    icon_dpi: u32,
     frame: Option<Buffer>,
-    frost: Option<canvas::Frost>,
+    background: canvas::Backdrop,
     previous: Option<(Buffer, Instant)>,
     scale: f32,
     width: i32,
     height: i32,
+    anchored: bool,
+    tray_point: Option<POINT>,
+    open: bool,
+    alpha: u8,
+    fade: Option<(u8, Instant)>,
+    pressed: Action,
+    keyboard_origin: Option<POINT>,
     start: Instant,
     motion: bool,
     animated: bool,
     taskbar: u32,
-    dismissed: Option<Instant>,
+    tray_v4: bool,
     in_menu: bool,
     in_tray: bool,
 }
 thread_local! {static APP:RefCell<Option<Window>>=const{RefCell::new(None)};}
 fn with<T>(f: impl FnOnce(&mut Window) -> T) -> T {
     APP.with_borrow_mut(|state| f(state.as_mut().expect("window initialized")))
-}
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 unsafe fn cursor() -> POINT {
     let mut p = POINT::default();
@@ -86,55 +96,71 @@ unsafe fn transition(hwnd: HWND) {
     }
     refresh(hwnd);
 }
-unsafe fn layout(hwnd: HWND, anchor: bool) {
+unsafe fn layout(hwnd: HWND, opening: bool) {
     KillTimer(hwnd, TRANSITION);
     with(|app| app.previous = None);
-    let mon = if anchor {
-        MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST)
+    let anchored = with(|a| {
+        if opening {
+            a.anchored = true;
+        }
+        a.anchored && a.in_tray
+    });
+    let icon = if anchored { tray::anchor() } else { None };
+    let (mon, anchor) = if let Some(p) = icon {
+        (
+            MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST),
+            Anchor::Tray(p),
+        )
+    } else if opening {
+        (
+            MonitorFromPoint(cursor(), MONITOR_DEFAULTTONEAREST),
+            Anchor::Corner,
+        )
     } else {
-        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        let mut current = RECT::default();
+        GetWindowRect(hwnd, &mut current);
+        (
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            Anchor::Moved(current),
+        )
     };
     let mut mi = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    GetMonitorInfoW(mon, &mut mi);
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return;
+    }
     let mut dx = 96;
     let mut dy = 96;
-    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-    let area = mi.rcWork;
-    let (width, height, corner) = with(|app| {
-        let h = app.panel.height();
-        app.scale = (dx as f32 / 96.)
-            .min((area.bottom - area.top - 20) as f32 / h)
-            .min((area.right - area.left - 20) as f32 / WIDTH)
-            .max(0.5);
-        app.width = (WIDTH * app.scale).round() as i32;
-        app.height = (h * app.scale).round() as i32;
+    if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 || dx == 0 {
+        dx = GetDpiForWindow(hwnd).max(96);
+    }
+    let placement::Placement {
+        x,
+        y,
+        width,
+        height,
+        scale,
+    } = placement::fit(
+        mi.rcWork,
+        mi.rcMonitor,
+        dx,
+        with(|a| a.panel.height()),
+        anchor,
+    );
+    let corner = (40. * scale).round() as i32;
+    with(|app| {
+        app.scale = scale;
+        app.width = width;
+        app.height = height;
         app.frame = None;
-        (app.width, app.height, (40. * app.scale) as i32)
     });
-    let mut current = RECT::default();
-    GetWindowRect(hwnd, &mut current);
-    let x = if anchor {
-        area.right - width - 10
-    } else {
-        current.left.min(area.right - width - 10).max(area.left)
-    };
-    let y = if anchor {
-        area.bottom - height - 10
-    } else {
-        (current.bottom - height)
-            .min(area.bottom - height - 10)
-            .max(area.top)
-    };
-    if anchor && IsWindowVisible(hwnd) == 0 {
-        let frost = if with(|a| a.panel.config.opacity < 100) {
-            canvas::Frost::sample(x, y, width, height)
-        } else {
-            None
-        };
-        with(|a| a.frost = frost);
+    if opening && IsWindowVisible(hwnd) == 0 {
+        // Sample before showing the window even at 100%. The user can lower
+        // opacity while it is open, when sampling would capture Tokn itself.
+        let frost = canvas::Frost::sample(x, y, width, height);
+        with(|a| a.background = canvas::Backdrop::new(frost));
     }
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
@@ -161,34 +187,88 @@ unsafe fn clipboard(hwnd: HWND) -> String {
     CloseClipboard();
     value
 }
-unsafe fn appearance(hwnd: HWND) {
-    let (config, tray, present) = with(|app| (app.panel.config, app.notify, app.in_tray));
-    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    if config.icon_visible() != present {
-        let ok = Shell_NotifyIconW(if present { NIM_DELETE } else { NIM_ADD }, &tray) != 0;
-        with(|app| app.in_tray = !present && ok);
+fn eased_alpha(from: u8, opening: bool, elapsed: f32) -> u8 {
+    let (to, duration) = if opening { (255., 0.125) } else { (0., 0.095) };
+    let t = (elapsed / duration).min(1.);
+    (to + (from as f32 - to) * (1. - t).powi(3)).round() as u8
+}
+unsafe fn fade_tick(hwnd: HWND) {
+    let Some((alpha, target)) = with(|a| {
+        let (from, start) = a.fade?;
+        let target = if a.open { 255 } else { 0 };
+        let alpha = if a.motion {
+            eased_alpha(from, a.open, start.elapsed().as_secs_f32())
+        } else {
+            target
+        };
+        Some((alpha, target))
+    }) else {
+        return;
+    };
+    if alpha == target {
+        finish_fade(hwnd);
+    } else {
+        with(|a| a.alpha = alpha);
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    }
+}
+unsafe fn finish_fade(hwnd: HWND) {
+    KillTimer(hwnd, FADE);
+    let alpha = with(|a| {
+        a.fade = None;
+        a.alpha = if a.open { 255 } else { 0 };
+        a.alpha
+    });
+    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    if alpha == 0 {
+        ShowWindow(hwnd, SW_HIDE);
+        with(|a| {
+            a.frame = None;
+            a.background = canvas::Backdrop::default();
+        });
+    }
+}
+unsafe fn fade(hwnd: HWND) {
+    let animate = with(|a| {
+        a.fade = Some((a.alpha, Instant::now()));
+        a.motion && a.alpha != if a.open { 255 } else { 0 }
+    });
+    if !animate || SetTimer(hwnd, FADE, 15, None) == 0 {
+        finish_fade(hwnd);
     }
 }
 unsafe fn hide(hwnd: HWND) {
-    if !with(|a| a.in_tray) {
+    if !with(|a| a.open && a.in_tray) {
         return;
     }
-
-    ShowWindow(hwnd, SW_HIDE);
+    cancel_press(hwnd);
+    with(|a| {
+        a.open = false;
+        a.previous = None;
+        a.animated = false;
+        a.keyboard_origin = None;
+        a.tray_point = None;
+        a.panel.reset_navigation();
+    });
     KillTimer(hwnd, ANIMATE);
     KillTimer(hwnd, CLOCK);
     KillTimer(hwnd, TRANSITION);
-    with(|app| app.previous = None);
-    with(|app| {
-        app.frame = None;
-        app.frost = None;
-        app.animated = false;
-        app.panel.focus = Action::None
-    });
+    KillTimer(hwnd, DEACTIVATE);
+    fade(hwnd);
 }
 unsafe fn reveal(hwnd: HWND, activate: bool) {
-    layout(hwnd, true);
+    let opening = with(|a| !std::mem::replace(&mut a.open, true));
+    if opening {
+        // The first visible frame must contain the new page, even when animations
+        // are disabled. Reversing a dismissal keeps its last composited opacity.
+        SetLayeredWindowAttributes(hwnd, 0, with(|a| a.alpha), LWA_ALPHA);
+    }
+    layout(hwnd, opening);
     ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+    UpdateWindow(hwnd);
+    if opening {
+        fade(hwnd);
+    }
     if activate {
         SetForegroundWindow(hwnd);
     }
@@ -198,15 +278,15 @@ unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
     with(|app| {
+        if !app.open {
+            return;
+        }
         let scale = app.scale;
         if app.frame.is_none() {
             let buffer = Buffer::new(dc, app.width, app.height);
+            app.background
+                .paint(&buffer, app.width, app.height, app.panel.config.opacity);
             let mut c = Canvas::new(buffer.dc, scale);
-            if app.panel.config.opacity < 100
-                && let Some(backdrop) = &mut app.frost
-            {
-                backdrop.paint(&mut c, app.panel.height());
-            }
             app.panel.draw(&mut c);
             app.frame = Some(buffer);
             let animate = app.motion && !app.panel.rings.is_empty();
@@ -282,66 +362,6 @@ unsafe fn paint(hwnd: HWND) {
     });
     EndPaint(hwnd, &ps);
 }
-unsafe fn tray_menu(hwnd: HWND) {
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
-    let visible = IsWindowVisible(hwnd) != 0;
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        1,
-        if visible {
-            w!("Hide Tokn")
-        } else {
-            w!("Show Tokn")
-        },
-    );
-    AppendMenuW(menu, MF_STRING, 4, w!("Settings…"));
-    AppendMenuW(menu, MF_STRING, 2, w!("Back to today"));
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, 3, w!("Quit Tokn"));
-    let p = cursor();
-    SetForegroundWindow(hwnd);
-    with(|a| a.in_menu = true);
-    let action = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        p.x,
-        p.y,
-        0,
-        hwnd,
-        null(),
-    );
-    with(|a| a.in_menu = false);
-    DestroyMenu(menu);
-    match action {
-        1 if visible => hide(hwnd),
-        1 => reveal(hwnd, true),
-        2 => {
-            with(|a| {
-                a.panel.select(Action::Today);
-                a.panel.browsing = false;
-                a.panel.settings = false;
-                a.panel.config.header = crate::settings::Period::Day;
-            });
-            reveal(hwnd, true)
-        }
-        4 => {
-            with(|a| {
-                if !a.panel.settings {
-                    a.panel.select(Action::Menu)
-                }
-            });
-            reveal(hwnd, true)
-        }
-        3 => {
-            DestroyWindow(hwnd);
-        }
-        _ => {}
-    }
-}
 unsafe fn focus(hwnd: HWND, action: Action) {
     let (old, scale, height) = with(|app| {
         (
@@ -370,13 +390,90 @@ unsafe fn focus(hwnd: HWND, action: Action) {
         refresh(hwnd)
     }
 }
-fn hit(lp: LPARAM) -> Action {
+fn hit_at(x: i32, y: i32) -> Action {
     with(|app| {
-        app.panel.hit(
-            lp as i16 as f32 / app.scale,
-            (lp >> 16) as i16 as f32 / app.scale,
-        )
+        if !app.open || !(0..app.width).contains(&x) || !(0..app.height).contains(&y) {
+            return Action::None;
+        }
+        app.panel.hit(x as f32 / app.scale, y as f32 / app.scale)
     })
+}
+fn unpack_point(packed: u32) -> POINT {
+    POINT {
+        x: packed as i16 as i32,
+        y: (packed >> 16) as i16 as i32,
+    }
+}
+fn hit(lp: LPARAM) -> Action {
+    let p = unpack_point(lp as u32);
+    hit_at(p.x, p.y)
+}
+unsafe fn cancel_press(hwnd: HWND) {
+    with(|a| a.pressed = Action::None);
+    if GetCapture() == hwnd {
+        ReleaseCapture();
+    }
+}
+fn released(pressed: Action, over: Action) -> bool {
+    pressed.clickable() && pressed == over
+}
+fn navigate(panel: &mut Panel, key: u16) -> bool {
+    if panel.settings {
+        return false;
+    }
+    if panel.browsing {
+        return match key {
+            VK_HOME => panel.first_history_page(),
+            VK_PRIOR | VK_LEFT => panel.page_history(false),
+            VK_NEXT | VK_RIGHT => panel.page_history(true),
+            _ => false,
+        };
+    }
+    let today = chrono::Local::now().date_naive();
+    let age = (today - panel.selected.unwrap_or(today)).num_days();
+    let days = match key {
+        VK_LEFT => age + 1,
+        VK_RIGHT => age - 1,
+        VK_HOME => 0,
+        _ => return false,
+    }
+    .clamp(0, 364);
+    panel.select(Action::Day(today - chrono::Days::new(days as u64)));
+    panel.back = ((days as usize) / 7).saturating_sub(14).min(24);
+    panel.focus = Action::None;
+    true
+}
+unsafe fn activate(hwnd: HWND, action: Action) {
+    if !action.clickable() {
+        return;
+    }
+    let before = with(|a| a.panel.height());
+    match action {
+        Action::Quit => {
+            DestroyWindow(hwnd);
+            return;
+        }
+        Action::Address | Action::Secret => {
+            let value = clipboard(hwnd);
+            with(|a| a.panel.paste(action, value));
+        }
+        Action::HistoryPage(next) => {
+            if !with(|a| a.panel.page_history(next)) {
+                return;
+            }
+        }
+        _ => with(|a| a.panel.select(action)),
+    }
+    match action {
+        Action::Floating | Action::KeepIcon => tray::appearance(),
+        Action::Choose(_) => tray::tooltip(),
+        _ => {}
+    }
+    if with(|a| a.panel.height() != before) {
+        layout(hwnd, false)
+    } else {
+        transition(hwnd)
+    }
 }
 unsafe fn update(hwnd: HWND) {
     let changed = with(|app| {
@@ -388,34 +485,13 @@ unsafe fn update(hwnd: HWND) {
         app.panel.data = data;
         app.panel.height() != height
     });
-    let tray = with(|app| {
-        let labels = app.panel.config.bar(&app.panel.data);
-        let mut lines = vec!["Tokn".to_owned()];
-        for (i, s) in labels.iter().enumerate() {
-            if !s.is_empty() {
-                lines.push(format!(
-                    "{} · {}",
-                    crate::settings::Settings::CHOICES[app.panel.config.lines[i]],
-                    s
-                ));
-            }
-        }
-        let tip = wide(&lines.join("\n"));
-        if app.notify.szTip.starts_with(&tip) {
-            return None;
-        }
-        app.notify.szTip.fill(0);
-        app.notify.szTip[..tip.len()].copy_from_slice(&tip);
-        Some(app.notify)
-    });
-    if let Some(tray) = tray {
-        Shell_NotifyIconW(NIM_MODIFY, &tray);
-    }
-    if IsWindowVisible(hwnd) != 0 {
+    tray::tooltip();
+    if with(|a| a.open) {
         if changed {
             layout(hwnd, false)
+        } else {
+            refresh(hwnd)
         }
-        refresh(hwnd)
     }
 }
 unsafe fn motion() {
@@ -434,13 +510,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
     match msg {
         WM_ERASEBKGND => return 1,
+        WM_NCHITTEST if !with(|a| a.open) => return HTTRANSPARENT as i16 as LRESULT,
         WM_PAINT => paint(hwnd),
-        WM_ACTIVATE
-            if wp as u16 == WA_INACTIVE as u16
-                && with(|a| !a.in_menu && !a.panel.config.floating && !a.panel.settings) =>
-        {
-            with(|a| a.dismissed = Some(Instant::now()));
-            hide(hwnd)
+        WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => tray::deactivate(hwnd),
+        WM_ACTIVATE => {
+            KillTimer(hwnd, DEACTIVATE);
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_CLOSE => hide(hwnd),
         WM_DESTROY => {
@@ -450,40 +525,43 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SETTINGCHANGE => {
             motion();
-            refresh(hwnd)
-        }
-        WM_DPICHANGED | WM_DISPLAYCHANGE => {
-            PostMessageW(hwnd, WM_APP + 4, 0, 0);
-        }
-        m if m == WM_APP + 4 => layout(hwnd, false),
-        SHOW => reveal(hwnd, true),
-        TRAY => match lp as u32 {
-            WM_LBUTTONUP => {
-                if with(|a| {
-                    a.dismissed
-                        .take()
-                        .is_some_and(|t| t.elapsed().as_millis() < 240)
-                }) {
-                    return 0;
-                }
-                if IsWindowVisible(hwnd) != 0 {
-                    hide(hwnd)
-                } else {
-                    reveal(hwnd, true)
-                }
+            tray::refresh_icon();
+            if with(|a| !a.motion && a.fade.is_some()) {
+                finish_fade(hwnd)
             }
-            WM_RBUTTONUP => tray_menu(hwnd),
-            _ => {}
-        },
+            if with(|a| a.open) {
+                layout(hwnd, false)
+            }
+        }
+        WM_ENTERSIZEMOVE => with(|a| a.anchored = false),
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            PostMessageW(hwnd, REFLOW, 0, 0);
+        }
+        REFLOW => {
+            tray::refresh_icon();
+            if with(|a| a.open) {
+                layout(hwnd, false)
+            }
+        }
+        SHOW => reveal(hwnd, true),
+        TRAY => tray::event(hwnd, wp, lp),
         RELEASE if wp != 0 => {
             DestroyWindow(hwnd);
         }
         RELEASE => {
-            if IsWindowVisible(hwnd) != 0 {
+            if with(|a| a.open) {
                 refresh(hwnd)
             }
         }
         UPDATED => update(hwnd),
+        WM_TIMER if wp == DEACTIVATE => {
+            if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON as i32) >= 0
+            {
+                KillTimer(hwnd, DEACTIVATE);
+                tray::auto_hide(hwnd);
+            }
+        }
+        WM_TIMER if wp == FADE => fade_tick(hwnd),
         WM_TIMER if wp == TRANSITION => {
             InvalidateRect(hwnd, null(), 0);
         }
@@ -502,19 +580,26 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER if wp == CLOCK => update(hwnd),
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 => {
-            let actionable = with(|a| {
-                !matches!(
-                    a.panel.focus,
-                    Action::None | Action::Drag | Action::Quota(..) | Action::Row(_)
-                )
-            });
-            SetCursor(LoadCursorW(
-                null_mut(),
-                if actionable { IDC_HAND } else { IDC_ARROW },
-            ));
+            let mut p = cursor();
+            ScreenToClient(hwnd, &mut p);
+            let shape = match hit_at(p.x, p.y) {
+                Action::Drag => IDC_SIZEALL,
+                a if a.clickable() => IDC_HAND,
+                _ => IDC_ARROW,
+            };
+            SetCursor(LoadCursorW(null_mut(), shape));
             return 1;
         }
         WM_MOUSEMOVE => {
+            // Layered-window updates can generate a move at a stationary cursor.
+            // Leave Tab focus in place until the pointer actually moves.
+            if let Some(origin) = with(|a| a.keyboard_origin) {
+                let p = cursor();
+                if p.x == origin.x && p.y == origin.y {
+                    return 0;
+                }
+                with(|a| a.keyboard_origin = None);
+            }
             let mut t = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -522,116 +607,119 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 dwHoverTime: 0,
             };
             TrackMouseEvent(&mut t);
-            focus(hwnd, hit(lp));
+            let over = hit(lp);
+            let pressed = with(|a| a.pressed);
+            focus(
+                hwnd,
+                if pressed == Action::None || pressed == over {
+                    over
+                } else {
+                    Action::None
+                },
+            );
         }
-        WM_MOUSELEAVE => focus(hwnd, Action::None),
-        WM_MOUSEWHEEL if with(|a| a.panel.browsing) => {
+        WM_MOUSELEAVE if with(|a| a.keyboard_origin.is_none()) => focus(hwnd, Action::None),
+        WM_MOUSEWHEEL if with(|a| a.open && a.panel.browsing && !a.panel.settings) => {
             if with(|a| a.panel.scroll(-((wp >> 16) as i16 as f32) / 120.)) {
                 transition(hwnd)
             }
         }
-        WM_RBUTTONUP => tray_menu(hwnd),
-        WM_LBUTTONDOWN if hit(lp) == Action::Drag => {
-            ReleaseCapture();
-            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-        }
-        WM_LBUTTONUP => {
-            let action = hit(lp);
-            if action == Action::Quit {
-                DestroyWindow(hwnd);
+        WM_CONTEXTMENU if with(|a| a.open) => {
+            let p = if lp == -1 {
+                // Keyboard invocation belongs beside the panel header, even
+                // when the pointer is on a different monitor.
+                let mut p = with(|a| POINT {
+                    x: a.width / 2,
+                    y: (32. * a.scale) as i32,
+                });
+                ClientToScreen(hwnd, &mut p);
+                p
             } else {
-                if matches!(action, Action::Address | Action::Secret) {
-                    let s = clipboard(hwnd);
-                    with(|a| a.panel.paste(action, s));
-                } else {
-                    with(|a| a.panel.select(action));
-                }
-                if matches!(
-                    action,
-                    Action::Floating | Action::KeepIcon | Action::Opacity(_)
-                ) {
-                    appearance(hwnd);
-                }
-                if !matches!(
-                    action,
-                    Action::None | Action::Drag | Action::Quota(..) | Action::Row(_)
-                ) {
-                    transition(hwnd)
-                }
+                unpack_point(lp as u32)
+            };
+            tray::menu(hwnd, p)
+        }
+        WM_CAPTURECHANGED => with(|a| a.pressed = Action::None),
+        WM_CANCELMODE => {
+            cancel_press(hwnd);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_LBUTTONDOWN => {
+            with(|a| a.keyboard_origin = None);
+            let action = hit(lp);
+            focus(hwnd, action);
+            if action == Action::Drag {
+                cancel_press(hwnd);
+                SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    HTCAPTION as usize,
+                    GetMessagePos() as LPARAM,
+                );
+            } else if action.clickable() {
+                SetCapture(hwnd);
+                with(|a| a.pressed = action);
             }
         }
+        WM_LBUTTONUP => {
+            let pressed = with(|a| a.pressed);
+            let over = hit(lp);
+            cancel_press(hwnd);
+            if released(pressed, over) {
+                activate(hwnd, over);
+            } else {
+                focus(hwnd, over)
+            }
+        }
+        WM_KEYDOWN if !with(|a| a.open) => return 0,
         WM_KEYDOWN => match wp as u16 {
+            VK_RETURN | VK_SPACE | VK_ESCAPE if lp & (1 << 30) != 0 => {}
             VK_ESCAPE => {
-                if with(|a| a.panel.settings || a.panel.browsing) {
-                    with(|a| {
-                        a.panel.select(if a.panel.settings {
-                            Action::Menu
-                        } else {
-                            Action::Sessions
-                        })
-                    });
-                    transition(hwnd);
-                } else if with(|a| matches!(a.panel.focus, Action::Quota(..) | Action::Row(_))) {
+                if with(|a| a.pressed != Action::None) {
+                    cancel_press(hwnd);
+                } else if with(|a| a.panel.settings) {
+                    activate(hwnd, Action::Menu);
+                } else if with(|a| a.panel.browsing) {
+                    activate(hwnd, Action::Sessions);
+                } else if with(|a| {
+                    matches!(
+                        a.panel.focus,
+                        Action::Quota(..) | Action::Row(_) | Action::Day(_) | Action::Trend(_)
+                    )
+                }) {
                     focus(hwnd, Action::None)
                 } else {
                     hide(hwnd)
                 }
             }
-            VK_TAB if with(|a| !a.panel.browsing && !a.panel.settings) => {
-                let next = with(|a| {
-                    let actions: Vec<_> = a
-                        .panel
-                        .data
-                        .limits
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(i, (_, v))| (0..v.len()).map(move |j| Action::Quota(i, j)))
-                        .collect();
-                    let idx = actions
-                        .iter()
-                        .position(|v| *v == a.panel.focus)
-                        .map_or(0, |i| i + 1);
-                    actions.get(idx).copied().unwrap_or_default()
-                });
-                focus(hwnd, next);
+            VK_RETURN | VK_SPACE if with(|a| a.keyboard_origin.is_some()) => {
+                activate(hwnd, with(|a| a.panel.focus))
             }
-            VK_LEFT | VK_RIGHT | VK_HOME if with(|a| a.panel.browsing && !a.panel.settings) => {
-                with(|a| match wp as u16 {
-                    VK_HOME => a.panel.history_page = 0,
-                    key => a.panel.select(Action::HistoryPage(key == VK_RIGHT)),
-                });
-                transition(hwnd);
+            VK_TAB => {
+                let reverse = GetKeyState(VK_SHIFT as i32) < 0;
+                let p = cursor();
+                with(|a| a.keyboard_origin = Some(p));
+                focus(hwnd, with(|a| a.panel.next_focus(reverse)));
             }
-            VK_LEFT | VK_RIGHT | VK_HOME if with(|a| !a.panel.settings) => {
-                with(|app| {
-                    let p = &mut app.panel;
-                    let today = chrono::Local::now().date_naive();
-                    let day = p.selected.unwrap_or(today);
-                    let offset = if wp as u16 == VK_LEFT { 1 } else { -1 };
-                    let days = if wp as u16 == VK_HOME {
-                        0
+            key @ (VK_PRIOR | VK_NEXT | VK_LEFT | VK_RIGHT | VK_HOME) => {
+                if with(|a| navigate(&mut a.panel, key)) {
+                    if with(|a| a.panel.browsing) {
+                        transition(hwnd)
                     } else {
-                        ((today - day).num_days() + offset).clamp(0, 364)
-                    };
-                    p.select(Action::Day(today - chrono::Days::new(days as u64)));
-                    p.back = ((days as usize) / 7).saturating_sub(14).min(24);
-                });
-                refresh(hwnd)
+                        refresh(hwnd)
+                    }
+                }
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         },
-        m if m == with(|a| a.taskbar) => {
-            let tray = with(|a| a.notify);
-            if with(|a| a.panel.config.icon_visible()) {
-                let added = Shell_NotifyIconW(NIM_ADD, &tray) != 0;
-                with(|a| a.in_tray = added);
-                if added
-                    && !with(|a| a.panel.config.floating)
-                    && IsWindowVisible(hwnd) != 0
-                    && GetForegroundWindow() != hwnd
-                {
-                    hide(hwnd)
-                }
+        m if m != 0 && m == with(|a| a.taskbar) => {
+            with(|a| a.in_tray = false);
+            tray::refresh_icon();
+            tray::appearance();
+            if with(|a| !a.in_tray && !a.open) {
+                reveal(hwnd, false)
+            } else {
+                tray::auto_hide(hwnd)
             }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -668,7 +756,8 @@ pub fn run(roots: Roots) {
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: GetModuleHandleW(null()),
-            hIcon: icon,
+            // The class and the tray have independent lifetimes when DPI changes.
+            hIcon: CopyIcon(icon),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             lpszClassName: name,
             ..Default::default()
@@ -689,18 +778,12 @@ pub fn run(roots: Roots) {
             null(),
         );
         if hwnd.is_null() {
+            UnregisterClassW(name, class.hInstance);
+            DestroyIcon(class.hIcon);
+            DestroyIcon(icon);
+            GdiplusShutdown(token);
             return;
         }
-        let mut notify = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
-            uCallbackMessage: TRAY,
-            hIcon: icon,
-            ..Default::default()
-        };
-        notify.szTip[..5].copy_from_slice(&wide("Tokn"));
         let inbox = Inbox::default();
         let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
         APP.set(Some(Window {
@@ -711,21 +794,29 @@ pub fn run(roots: Roots) {
             in_menu: false,
             in_tray: false,
             inbox: inbox.clone(),
-            notify,
+            notify: tray::notification(hwnd, icon),
+            icon_dpi: GetDpiForSystem(),
             frame: None,
-            frost: None,
+            background: canvas::Backdrop::default(),
             previous: None,
             scale: 1.,
             width: 390,
             height: 766,
+            anchored: true,
+            tray_point: None,
+            open: false,
+            alpha: 0,
+            fade: None,
+            pressed: Action::None,
+            keyboard_origin: None,
             start: Instant::now(),
             motion: true,
             animated: false,
             taskbar,
-            dismissed: None,
+            tray_v4: false,
         }));
         motion();
-        appearance(hwnd);
+        tray::appearance();
         let has_tray = with(|a| a.in_tray);
         if !has_tray
             || with(|a| a.panel.config.floating)
@@ -750,8 +841,85 @@ pub fn run(roots: Roots) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        DestroyIcon(with(|a| a.notify.hIcon));
         APP.set(None);
-        DestroyIcon(icon);
+        UnregisterClassW(name, class.hInstance);
+        DestroyIcon(class.hIcon);
         GdiplusShutdown(token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_and_settings_never_change_the_calendar_behind_them() {
+        let day = chrono::Local::now().date_naive() - chrono::Days::new(2);
+        let mut p = Panel {
+            selected: Some(day),
+            settings: true,
+            ..Default::default()
+        };
+        for key in [VK_HOME, VK_RIGHT, VK_LEFT, VK_NEXT, VK_PRIOR] {
+            assert!(!navigate(&mut p, key));
+        }
+        assert_eq!(p.selected, Some(day));
+        p.settings = false;
+        p.select(Action::Sessions);
+        p.data.rows = vec![
+            tokn::collector::Row {
+                activity: vec![day],
+                agent: tokn::usage::Agent::Codex,
+                title: String::new(),
+                model: String::new(),
+                total: 0,
+                last: 0,
+                active: false,
+            };
+            30
+        ];
+        for (key, page) in [(VK_NEXT, 1), (VK_RIGHT, 2), (VK_LEFT, 1), (VK_PRIOR, 0)] {
+            assert!(navigate(&mut p, key));
+            assert_eq!(p.history_page, page);
+        }
+        assert!(!navigate(&mut p, VK_HOME));
+        assert!(navigate(&mut p, VK_RIGHT));
+        assert!(navigate(&mut p, VK_HOME));
+        assert_eq!(p.history_page, 0);
+        assert_eq!(p.selected, Some(day));
+        p.select(Action::Sessions);
+        assert!(navigate(&mut p, VK_HOME));
+        assert_eq!(p.selected, None);
+    }
+
+    #[test]
+    fn releasing_over_another_button_or_passive_row_cannot_activate_it() {
+        assert!(released(Action::Menu, Action::Menu));
+        assert!(!released(Action::None, Action::Quit));
+        assert!(!released(Action::Menu, Action::Quit));
+        assert!(!released(Action::Drag, Action::Drag));
+        assert!(!released(Action::Row(1), Action::Row(1)));
+        assert!(!released(Action::HistoryRow(0), Action::HistoryRow(0)));
+        assert!(!released(Action::Opacity(80), Action::Opacity(85)));
+    }
+
+    #[test]
+    fn flyout_eases_out_and_can_reverse_without_an_opacity_jump() {
+        assert_eq!(eased_alpha(0, true, 0.), 0);
+        let half = eased_alpha(0, true, 0.0625);
+        assert!(half > 200 && half < 255);
+        assert_eq!(eased_alpha(half, false, 0.), half);
+        let closing = eased_alpha(half, false, 0.045);
+        assert!(closing > 0 && closing < 50);
+        assert_eq!(eased_alpha(closing, true, 0.), closing);
+        assert_eq!(eased_alpha(closing, true, 0.125), 255);
+        assert_eq!(eased_alpha(255, false, 0.095), 0);
+    }
+
+    #[test]
+    fn signed_message_points_survive_negative_monitor_origins_and_mouse_capture() {
+        let p = unpack_point(((-240i16 as u16 as u32) << 16) | (-1210i16 as u16 as u32));
+        assert_eq!((p.x, p.y), (-1210, -240));
     }
 }

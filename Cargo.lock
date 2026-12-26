@@ -1041,11 +1041,12 @@ dependencies = [
 
 [[package]]
 name = "tokn"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chacha20poly1305",
  "chrono",
+ "find-msvc-tools",
  "getrandom 0.3.4",
  "hex",
  "memchr",

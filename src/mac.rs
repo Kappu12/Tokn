@@ -25,6 +25,7 @@ struct App {
     view: Id,
     clock: Instant,
     motion: bool,
+    keyboard_focus: bool,
     timer: Id,
     frame: Id,
     prior: Id,
@@ -53,9 +54,10 @@ unsafe fn hide() {
     let (win, can) = with(|a| (a.window, a.panel.config.icon_visible()));
     if can {
         with(|a| {
+            a.panel.reset_navigation();
+            a.keyboard_focus = false;
             release_image(&mut a.frame);
             release_image(&mut a.prior);
-            a.panel.focus = Action::None;
             if !a.timer.is_null() {
                 let _: () = msg_send![a.timer, invalidate];
                 a.timer = null_mut();
@@ -169,7 +171,7 @@ unsafe extern "C-unwind" fn toggle(_: &AnyObject, _: Sel, _: Id) {
     if visible() { hide() } else { show() }
 }
 unsafe extern "C-unwind" fn resign(_: &AnyObject, _: Sel, _: Id) {
-    if with(|a| !a.panel.config.floating && !a.panel.settings) {
+    if with(|a| a.panel.can_auto_hide()) {
         hide()
     }
 }
@@ -275,7 +277,10 @@ unsafe fn action(view: &AnyObject, e: Id) -> Action {
 }
 unsafe extern "C-unwind" fn moved(view: &AnyObject, _: Sel, e: Id) {
     let hit = action(view, e);
-    let old = with(|a| std::mem::replace(&mut a.panel.focus, hit));
+    let old = with(|a| {
+        a.keyboard_focus = false;
+        std::mem::replace(&mut a.panel.focus, hit)
+    });
     if old != hit {
         if old.same_chart(hit) {
             request_display()
@@ -316,16 +321,28 @@ unsafe fn select(hit: Action) {
     }
 }
 unsafe extern "C-unwind" fn leave(_: &AnyObject, _: Sel, _: Id) {
-    with(|a| a.panel.focus = Action::None);
+    with(|a| {
+        if !a.keyboard_focus {
+            a.panel.focus = Action::None;
+        }
+    });
     repaint();
 }
 unsafe extern "C-unwind" fn click(view: &AnyObject, _: Sel, e: Id) {
+    with(|a| a.keyboard_focus = false);
     let hit = action(view, e);
+    if hit == Action::Drag {
+        let win = with(|a| a.window);
+        let _: () = msg_send![win,performWindowDragWithEvent:e];
+    } else {
+        activate(hit);
+    }
+}
+unsafe fn activate(hit: Action) {
+    if !hit.clickable() {
+        return;
+    }
     match hit {
-        Action::Drag => {
-            let win = with(|a| a.window);
-            let _: () = msg_send![win,performWindowDragWithEvent:e];
-        }
         Action::Quit => {
             let _: () = msg_send![application(),terminate:null_mut::<AnyObject>()];
         }
@@ -333,9 +350,8 @@ unsafe extern "C-unwind" fn click(view: &AnyObject, _: Sel, e: Id) {
             let board: Id = msg_send![class!(NSPasteboard), generalPasteboard];
             let value: *const NSString =
                 msg_send![board,stringForType:&*NSString::from_str("public.utf8-plain-text")];
-            if let Some(value) = value.as_ref() {
-                with(|a| a.panel.paste(hit, value.to_string()));
-            }
+            let text = value.as_ref().map(ToString::to_string).unwrap_or_default();
+            with(|a| a.panel.paste(hit, text));
         }
         _ => {
             select(hit);
@@ -346,14 +362,42 @@ unsafe extern "C-unwind" fn click(view: &AnyObject, _: Sel, e: Id) {
 }
 unsafe extern "C-unwind" fn key(_: &AnyObject, _: Sel, e: Id) {
     let code: u16 = msg_send![e, keyCode];
-    if code == 53 {
-        if with(|a| a.panel.settings) {
-            select(Action::Menu)
-        } else if with(|a| a.panel.browsing) {
-            select(Action::Sessions)
-        } else {
-            hide()
+    let repeating: bool = msg_send![e, isARepeat];
+    match code {
+        // Escape backs out one level. Tab is the only way to arm keyboard activation.
+        53 if !repeating => {
+            if with(|a| a.panel.settings) {
+                select(Action::Menu)
+            } else if with(|a| a.panel.browsing) {
+                select(Action::Sessions)
+            } else {
+                hide()
+            }
         }
+        48 => {
+            let flags: usize = msg_send![e, modifierFlags];
+            let reverse = flags & (1 << 17) != 0;
+            with(|a| {
+                a.keyboard_focus = true;
+                a.panel.focus = a.panel.next_focus(reverse);
+            });
+            repaint()
+        }
+        36 | 49 | 76 if !repeating && with(|a| a.keyboard_focus) => {
+            activate(with(|a| a.panel.focus))
+        }
+        115 => {
+            if with(|a| a.panel.first_history_page()) {
+                transition()
+            }
+        }
+        116 | 121 | 123 | 124 => {
+            let older = matches!(code, 121 | 124);
+            if with(|a| a.panel.page_history(older)) {
+                transition()
+            }
+        }
+        _ => {}
     }
 }
 pub fn run(roots: Roots) {
@@ -465,6 +509,7 @@ pub fn run(roots: Roots) {
             window,
             clock: Instant::now(),
             motion: !reduce,
+            keyboard_focus: false,
             timer: null_mut(),
             frame: null_mut(),
             prior: null_mut(),
