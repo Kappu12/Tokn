@@ -28,7 +28,11 @@
 
 Tokn reads local session logs. You don't need a server or an API key.
 
-**Build from source.** There are no prebuilt apps on the [Releases page](https://github.com/Kappu12/Tokn/releases) yet.
+**Windows x64** — [Download Tokn](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-windows-x86_64.exe) and run it from a folder you can write to. Click the Tokn icon near the clock to open the dashboard. It may be under **^**.
+
+For other platforms, check the [latest release](https://github.com/Kappu12/Tokn/releases/latest) for a matching build or build from source below.
+
+### Build from source
 
 1. [Download the source ZIP](https://github.com/Kappu12/Tokn/archive/refs/heads/main.zip) and extract it, or clone this repository.
 2. Install [stable Rust](https://rust-lang.org/tools/install/) and open a terminal in the folder containing `Cargo.toml`.
