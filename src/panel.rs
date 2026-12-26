@@ -1,6 +1,9 @@
+mod history;
+mod preferences;
 use crate::canvas::{Canvas, point};
 use crate::settings::{Period, Settings};
 use chrono::{Datelike, Days, Local, NaiveDate};
+use preferences::Page;
 use std::time::Duration;
 use tokn::{FixedWindow, Pace, collector::Snapshot, quota_pace, usage::Limit};
 
@@ -30,10 +33,27 @@ fn model(s: &str) -> String {
     if s.is_empty() {
         return "Starting…".into();
     }
-    s.replace("claude-opus-", "Opus ")
-        .replace("claude-sonnet-", "Sonnet ")
-        .replace("claude-haiku-", "Haiku ")
-        .replace("gpt-", "GPT-")
+    for (prefix, name) in [
+        ("claude-opus-", "Opus"),
+        ("claude-sonnet-", "Sonnet"),
+        ("claude-haiku-", "Haiku"),
+    ] {
+        if let Some(version) = s.strip_prefix(prefix) {
+            let version = version
+                .rsplit_once('-')
+                .filter(|(_, tag)| tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(version, |(base, _)| base);
+            if let Some((major, minor)) = version.split_once('-')
+                && [major, minor]
+                    .iter()
+                    .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return format!("{name} {major}.{minor}");
+            }
+            return format!("{name} {version}");
+        }
+    }
+    s.replace("gpt-", "GPT-")
         .replace("claude-", "Claude ")
         .replace("-codex", " Codex")
         .replace("-mini", " mini")
@@ -121,6 +141,8 @@ pub enum Action {
     KeepIcon,
     Opacity(u8),
     Interval(u64),
+    TrayOptions,
+    OpenSync,
     EditLine(usize),
     Choose(usize),
     Logo,
@@ -134,6 +156,7 @@ pub enum Action {
     Row(usize),
     Sessions,
     HistoryPage(bool),
+    HistoryRow(usize),
     HistoryPeriod(Period),
     Models,
     Today,
@@ -146,7 +169,7 @@ pub enum Action {
 pub struct Panel {
     pub browsing: bool,
     pub startup: bool,
-    pub edit_line: Option<usize>,
+    pub(crate) page: Page,
     pub range: Period,
     pub history_page: usize,
     pub config: Settings,
@@ -164,6 +187,12 @@ pub struct Panel {
     pub rings: Vec<f32>,
 }
 impl Action {
+    pub fn clickable(self) -> bool {
+        !matches!(
+            self,
+            Self::None | Self::Drag | Self::Quota(..) | Self::Row(_) | Self::HistoryRow(_)
+        )
+    }
     pub fn same_chart(self, next: Self) -> bool {
         matches!(
             (self, next),
@@ -172,12 +201,65 @@ impl Action {
     }
 }
 impl Panel {
-    pub fn height(&self) -> f32 {
-        (670. + 88. * self.data.limits.len() as f32).max(if self.settings && MAC_EDITOR {
-            784.
+    pub fn reset_navigation(&mut self) {
+        self.settings = false;
+        self.browsing = false;
+        self.page = Page::Main;
+        self.link = Default::default();
+        self.focus = Action::None;
+        self.wheel = 0.;
+        self.history_page = 0;
+        self.message.clear();
+    }
+
+    pub fn can_auto_hide(&self) -> bool {
+        !self.config.floating && !(self.settings && self.page == Page::Sync)
+    }
+
+    pub fn next_focus(&self, reverse: bool) -> Action {
+        let mut items = Vec::new();
+        if self.settings {
+            items = self.settings_actions();
+        } else if self.browsing {
+            items.push(Action::Sessions);
+            items.extend(Period::ALL.map(Action::HistoryPeriod));
+            for x in [50., 340.] {
+                let action = self.history_hit(x, self.height() - 30.);
+                if matches!(action, Action::HistoryPage(_)) {
+                    items.push(action);
+                }
+            }
         } else {
-            0.
-        })
+            for (i, (_, limits)) in self.data.limits.iter().enumerate() {
+                items.extend((0..limits.len().min(2)).map(|j| Action::Quota(i, j)));
+            }
+            items.extend(Period::ALL.map(Action::Period));
+            items.extend([Action::Menu, Action::Sessions]);
+            if self.selected.is_some() {
+                items.push(Action::Today);
+            }
+            if self.model_pages > 1 {
+                items.push(Action::Models);
+            }
+            if self.back < 24 {
+                items.push(Action::Older);
+            }
+            if self.back > 0 {
+                items.push(Action::Newer);
+            }
+        }
+        if reverse {
+            items.reverse();
+        }
+        let i = items
+            .iter()
+            .position(|v| *v == self.focus)
+            .map_or(0, |i| i + 1);
+        items[i % items.len()]
+    }
+
+    pub fn height(&self) -> f32 {
+        670. + 88. * self.data.limits.len() as f32
     }
     fn origin(&self) -> f32 {
         self.height() - 527.
@@ -198,88 +280,24 @@ impl Panel {
                 }
             }
         }
-        let mut models: Vec<_> = totals.into_iter().collect();
+        let mut models: Vec<_> = totals.into_iter().filter(|(_, n)| *n > 0).collect();
         models.sort_by_key(|r| std::cmp::Reverse(r.1));
         models
     }
-    fn controls_y() -> f32 {
-        if MAC_EDITOR { 189. } else { 80. }
-    }
-    fn preview_hit(&self, x: f32, y: f32) -> Action {
-        if x < 70. {
-            return Action::Logo;
-        }
-        if x < 203. {
-            let values = self.config.bar(&self.data);
-            if values[0].is_empty() != values[1].is_empty() {
-                return Action::EditLine(usize::from(values[0].is_empty()));
-            }
-        }
-        Action::EditLine(usize::from(y >= 125.))
-    }
-    fn preferences_hit(&self, x: f32, y: f32) -> Action {
-        if y < 52. {
-            return if x < 62. { Action::Menu } else { Action::Drag };
-        }
-        if MAC_EDITOR && (87. ..163.).contains(&y) && (20. ..370.).contains(&x) {
-            return self.preview_hit(x, y);
-        }
-        if self.edit_line.is_some() {
-            return if (207. ..627.).contains(&y) {
-                Action::Choose(((y - 207.) / 42.) as usize)
-            } else {
-                Action::None
-            };
-        }
-        if y > self.height() - 55. && x >= 188. {
-            return Action::DailyChecks;
-        }
-        if y > self.height() - 55. && x < 144. {
-            return Action::Quit;
-        }
-        if !(12. ..378.).contains(&x) {
+    pub fn hit(&self, x: f32, y: f32) -> Action {
+        if !(0. ..390.).contains(&x) || !(0. ..self.height()).contains(&y) {
             return Action::None;
         }
-        let dy = y - Self::controls_y();
-        let col = |n: usize| (((x - 111.) / 259. * n as f32) as usize).min(n - 1);
-        match dy as i32 {
-            488..=528 if x >= 211. => Action::Update,
-            20..=60 => Action::Floating,
-            61..=102 if self.config.floating => Action::KeepIcon,
-            103..=144 => Action::Startup,
-            149..=185 if x >= 111. => Action::Opacity([76, 82, 88, 94, 100][col(5)]),
-            248..=289 if x >= 111. => Action::Address,
-            290..=333 if x >= 111. => Action::Secret,
-            337..=377 if x >= 111. => Action::Interval([5, 15, 30, 60][col(4)]),
-            388..=426 => Action::Connect,
-            429..=466 if x > 265. && !self.data.sync.is_empty() => Action::Disconnect,
-            _ => Action::None,
-        }
-    }
-    pub fn hit(&self, x: f32, y: f32) -> Action {
         if self.settings {
             return self.preferences_hit(x, y);
         }
         if self.browsing {
-            if y < 50. {
-                return if x < 62. {
-                    Action::Sessions
-                } else {
-                    Action::Drag
-                };
-            }
-            if y < 98. && x >= 150. {
-                return Action::HistoryPeriod(Period::ALL[(((x - 150.) / 73.) as usize).min(2)]);
-            }
-            if y >= self.height() - 67. {
-                return Action::HistoryPage(x > 195.);
-            }
-            return Action::None;
+            return self.history_hit(x, y);
         }
         if y < 51. {
-            return if x >= 332. {
+            return if (331. ..376.).contains(&x) && y >= 6. {
                 Action::Menu
-            } else if x >= 116. {
+            } else if (114. ..329.).contains(&x) && y >= 6. {
                 Action::Period(Period::ALL[(((x - 118.) / 69.) as usize).min(2)])
             } else {
                 Action::Drag
@@ -293,24 +311,31 @@ impl Panel {
             }
         }
         let y = y - self.origin();
-        if (0. ..38.).contains(&y) {
+        if !(12. ..378.).contains(&x) {
+            return Action::None;
+        }
+        if (3. ..37.).contains(&y) {
             return Action::Sessions;
         }
         if (37. ..109.).contains(&y) {
-            return Action::Row(((y - 37.) / 24.) as usize);
+            let i = ((y - 37.) / 24.) as usize;
+            if i < self.data.rows.len() {
+                return Action::Row(i);
+            }
         }
-        if (121. ..155.).contains(&y) && x > 215. {
+        if (121. ..154.).contains(&y) && x > 215. && self.selected.is_some() {
             return Action::Today;
         }
         if (154. ..244.).contains(&y) && self.model_pages > 1 {
             return Action::Models;
         }
-        if (249. ..287.).contains(&y) && x > 317. {
-            return if x < 345. {
-                Action::Older
-            } else {
-                Action::Newer
-            };
+        if (251. ..281.).contains(&y) {
+            if (320. ..347.).contains(&x) && self.back < 24 {
+                return Action::Older;
+            }
+            if (347. ..374.).contains(&x) && self.back > 0 {
+                return Action::Newer;
+            }
         }
         if (302. ..386.).contains(&y) && (19. ..368.).contains(&x) {
             let col = (((x - 19.) / 12.) as usize).min(28);
@@ -327,23 +352,6 @@ impl Panel {
         }
         Action::None
     }
-    pub fn scroll(&mut self, delta: f32) -> bool {
-        if !self.browsing {
-            return false;
-        }
-        if self.wheel.signum() != delta.signum() {
-            self.wheel = 0.;
-        }
-        self.wheel += delta;
-        let steps = self.wheel.trunc();
-        if steps == 0. {
-            return false;
-        }
-        self.wheel -= steps;
-        let prev = self.history_page;
-        self.history_page = prev.saturating_add_signed(steps.clamp(-4., 4.) as isize);
-        prev != self.history_page
-    }
     pub fn select(&mut self, action: Action) {
         let today = Local::now().date_naive();
         match action {
@@ -353,28 +361,36 @@ impl Panel {
                 self.model_page = 0;
                 self.config.save();
             }
-            Action::Menu if self.edit_line.is_some() => {
-                self.edit_line = None;
-                self.focus = Action::None
-            }
             Action::Menu => {
-                self.settings = !self.settings;
-                if self.settings {
-                    self.startup = crate::startup::enabled();
-                    self.message.clear();
-                    self.link = tokn::sync::Link::load();
+                if self.page == Page::Main {
+                    self.settings = !self.settings;
+                    if self.settings {
+                        self.startup = crate::startup::enabled();
+                    }
                 }
-                self.focus = Action::None
+                self.page = Page::Main;
+                self.link = Default::default();
+                self.message.clear();
+                self.focus = Action::None;
             }
-            Action::EditLine(i) => self.edit_line = Some(i),
+            Action::TrayOptions => {
+                self.page = Page::Tray(0);
+                self.focus = Action::None;
+            }
+            Action::OpenSync => {
+                self.link = tokn::sync::Link::load();
+                self.message.clear();
+                self.page = Page::Sync;
+                self.focus = Action::None;
+            }
+            Action::EditLine(i) => self.page = Page::Tray(i),
             Action::Choose(choice) => {
-                if let Some(i) = self.edit_line.take() {
+                if let Page::Tray(i) = self.page {
                     self.config.lines[i] = choice;
                     if self.config.lines == [0, 0] {
                         self.config.logo = true;
                     }
                     self.config.save();
-                    self.focus = Action::None;
                 }
             }
             Action::Floating | Action::KeepIcon | Action::Opacity(_) | Action::Logo => {
@@ -397,7 +413,7 @@ impl Panel {
             Action::Update => crate::updates::action(),
             Action::Startup => {
                 if crate::startup::set(!self.startup).is_err() {
-                    self.message = "Could not update login settings".into();
+                    self.message = "Could not change startup settings".into();
                 } else {
                     self.startup = crate::startup::enabled();
                     self.message.clear();
@@ -415,19 +431,20 @@ impl Panel {
             }
             Action::Connect => {
                 self.message = if self.link.address.is_empty() || self.link.secret.is_empty() {
-                    "Paste the address and pairing secret.".into()
+                    "Paste the server address and pairing key.".into()
                 } else if self.link.save().is_ok() {
                     "Connecting…".into()
                 } else {
-                    "Check server address and 64-digit key.".into()
+                    "Check the server address and pairing key.".into()
                 };
             }
             Action::Disconnect => {
-                self.link = tokn::sync::Link {
+                let cleared = tokn::sync::Link {
                     minutes: 15,
                     ..Default::default()
                 };
-                self.message = if self.link.save().is_ok() {
+                self.message = if cleared.save().is_ok() {
+                    self.link = cleared;
                     "Disconnected".into()
                 } else {
                     "Could not save settings".into()
@@ -457,15 +474,12 @@ impl Panel {
             }
             Action::HistoryPeriod(p) => {
                 self.range = p;
+                self.wheel = 0.;
                 self.selected = None;
                 self.history_page = 0;
             }
             Action::HistoryPage(next) => {
-                self.history_page = if next {
-                    self.history_page.saturating_add(1)
-                } else {
-                    self.history_page.saturating_sub(1)
-                };
+                self.page_history(next);
             }
             Action::Models => self.model_page = (self.model_page + 1) % self.model_pages.max(1),
             _ => {}
@@ -501,49 +515,33 @@ impl Panel {
                     67.,
                     32.,
                     9.,
-                    if current { 0xff485364 } else { 0xff2b323e },
+                    if current && self.focus == Action::Period(*p) {
+                        0xff53667d
+                    } else if current {
+                        0xff485364
+                    } else {
+                        0xff2b323e
+                    },
                 );
                 if current {
                     c.box_fill(x + 8., 12., 53., 1., 0., 0x32ffffff);
                 }
             }
-            c.label(
+            c.center(
                 p.label(),
-                x + [23., 15., 20.][i],
+                x,
                 28.,
-                51.,
+                69.,
                 13,
                 current,
-                false,
-                if current { WHITE } else { DIM },
+                if current || self.focus == Action::Period(*p) {
+                    WHITE
+                } else {
+                    DIM
+                },
             );
         }
-        c.box_fill(334., 9., 38., 38., 12., 0x44d0dfff);
-        c.box_fill(
-            335.,
-            10.,
-            36.,
-            36.,
-            11.,
-            if self.focus == Action::Menu {
-                0xff485364
-            } else {
-                0xff303641
-            },
-        );
-        c.arc(346.7, 21.7, 12.6, 0., 360., 1.65, WHITE);
-        c.arc(350.5, 25.5, 5., 0., 360., 1.5, WHITE);
-        for i in 0..8 {
-            let (dy, dx) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-            c.line(
-                353. + dx * 6.,
-                28. + dy * 6.,
-                353. + dx * 8.6,
-                28. + dy * 8.6,
-                2.,
-                WHITE,
-            )
-        }
+        settings_button(c, self.focus == Action::Menu);
         if matches!(crate::updates::state(), crate::updates::State::Available(_)) {
             c.box_fill(362., 8., 10., 10., 5., ICE);
         }
@@ -560,6 +558,20 @@ impl Panel {
             12,
             DIM,
         );
+        let scope = if data.failed > 0 {
+            format!("{} files unavailable", data.failed)
+        } else if data.pending > 0 {
+            format!("Indexing · {} left", data.pending)
+        } else if period == Period::Total && self.ready {
+            if data.devices > 1 {
+                format!("{} devices", data.devices)
+            } else {
+                "This device".into()
+            }
+        } else {
+            String::new()
+        };
+        c.end(&scope, 370., 62., 158., 12, DIM);
         let (n, cost) = period.total(data);
         let number = grouped(n);
         c.label(
@@ -669,22 +681,19 @@ impl Panel {
         for top in [0., 121., 248.] {
             c.box_fill(20., y + top, 350., 1., 0., RULE)
         }
+        let over = self.focus == Action::Sessions;
+        if over {
+            c.box_fill(13., y + 5., 364., 31., 9., 0x17c6daff);
+        }
         c.heading("Sessions", y + 21.);
-        c.text(
-            "Show all  ›",
-            92.,
-            y + 21.,
-            84.,
-            12,
-            if self.focus == Action::Sessions {
-                WHITE
-            } else {
-                DIM
-            },
-        );
         let running = data.rows.iter().filter(|s| s.running(time)).count();
-        let status = format!("{running} running");
-        c.end(&status, 370., y + 21., 155., 12, ICE);
+        if running > 0 {
+            c.text(&format!("{running} running"), 90., y + 21., 118., 12, ICE);
+        }
+        let color = if over { WHITE } else { ICE };
+        c.label("Show all", 267., y + 21., 85., 12, true, true, color);
+        c.line(362., y + 17., 366., y + 21., 1.6, color);
+        c.line(366., y + 21., 362., y + 25., 1.6, color);
         if data.rows.is_empty() {
             c.text(
                 if !self.ready || data.pending > 0 {
@@ -713,7 +722,7 @@ impl Panel {
                             if s.running(time) { "Running" } else { "Recent" }
                         ),
                         s.title.clone(),
-                        format!("{} · {} tokens", model(&s.model), s.total),
+                        format!("{} · {} tokens", model(&s.model), grouped(s.total)),
                     ],
                 ));
             }
@@ -757,17 +766,26 @@ impl Panel {
         } else {
             format!("{} · {}  ↩", day.format("%b %-d"), count(sum))
         };
+        if self.focus == Action::Models && pages > 1 {
+            c.box_fill(13., y + 154., 364., 88., 10., 0x12c6daff);
+        }
         c.end(
             &(date + &suffix),
             370.,
             y + 141.,
             225.,
             12,
-            if day == today { DIM } else { ICE },
+            if self.focus == Action::Today {
+                WHITE
+            } else if day == today {
+                DIM
+            } else {
+                ICE
+            },
         );
         if sum == 0 {
             c.text(
-                "No usage recorded for this day",
+                "No usage recorded for this period",
                 20.,
                 y + 190.,
                 350.,
@@ -924,22 +942,24 @@ impl Panel {
         c.heading("Activity", y + 266.);
         let info = format!("{active} active day{}", if active == 1 { "" } else { "s" });
         c.end(&info, 314., y + 266., 175., 12, DIM);
-        c.text(
-            "‹",
-            330.,
-            y + 265.,
-            18.,
-            19,
-            if self.back < 24 { WHITE } else { RULE },
-        );
-        c.text(
-            "›",
-            357.,
-            y + 265.,
-            18.,
-            19,
-            if self.back > 0 { WHITE } else { RULE },
-        );
+        for (x, action, dir, enabled) in [
+            (333.5, Action::Older, -1., self.back < 24),
+            (360.5, Action::Newer, 1., self.back > 0),
+        ] {
+            let over = enabled && self.focus == action;
+            if over {
+                c.box_fill(x - 12., y + 254., 24., 24., 7., 0x22c6daff);
+            }
+            let color = if over {
+                ICE
+            } else if enabled {
+                WHITE
+            } else {
+                0xff505866
+            };
+            c.line(x - 2. * dir, y + 262., x + 2. * dir, y + 266., 1.6, color);
+            c.line(x + 2. * dir, y + 266., x - 2. * dir, y + 270., 1.6, color);
+        }
         let chosen = self.selected.unwrap_or(today);
         let weekday = today.weekday().num_days_from_sunday() as i32;
         for col in 0..29 {
@@ -1020,6 +1040,38 @@ impl Panel {
         c.end("Today", 370., y + 508., 80., 11, DIM);
     }
 }
+fn settings_button(c: &Canvas, hovered: bool) {
+    let bg = if hovered { 0xff485364 } else { 0xff303641 };
+    let fg = if hovered { WHITE } else { 0xffdae2ed };
+    c.box_fill(
+        334.,
+        9.,
+        38.,
+        38.,
+        12.,
+        if hovered { 0x8890c8ff } else { 0x44d0dfff },
+    );
+    c.box_fill(335., 10., 36., 36., 11., bg);
+    // Eight short, bevelled teeth around a circular hub.
+    let tooth = [
+        (-0.31, 7.4),
+        (-0.23, 7.7),
+        (-0.18, 9.3),
+        (-0.11, 9.8),
+        (0.11, 9.8),
+        (0.18, 9.3),
+        (0.23, 7.7),
+        (0.31, 7.4),
+    ];
+    let gear = std::array::from_fn::<_, 64, _>(|i| {
+        let (offset, r) = tooth[i % 8];
+        let (dy, dx) = (std::f32::consts::FRAC_PI_4 * (i / 8) as f32 + offset).sin_cos();
+        point(353. + dx * r, 28. + dy * r)
+    });
+    c.polygon(&gear, fg);
+    c.box_fill(349.4, 24.4, 7.2, 7.2, 3.6, bg);
+}
+
 fn grouped(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -1034,14 +1086,22 @@ fn grouped(n: u64) -> String {
 impl Panel {
     pub fn paste(&mut self, action: Action, value: String) {
         let s = value.trim();
-        if action == Action::Secret {
-            if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let key = s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if s.is_empty() {
+            self.message = "Copy text first, then click the field.".into();
+        } else if action == Action::Secret {
+            if key {
                 self.link.secret = s.into();
-                self.message = "Key ready · Click Connect".into()
+                self.message = "Pairing key pasted".into()
             } else {
-                self.message = "Paste a 64-digit pairing key.".into()
+                self.message = "Paste a 64-character hexadecimal key.".into()
             }
-        } else if s.len() <= 256 && !s.contains(['@', '?', '#']) && !s.contains(char::is_whitespace)
+        } else if key {
+            self.message = "Paste the key in the pairing key field.".into();
+        } else if action == Action::Address
+            && s.len() <= 256
+            && !s.contains(['@', '?', '#'])
+            && !s.contains(char::is_whitespace)
         {
             self.link.address = s.into();
             self.message.clear();
@@ -1050,509 +1110,45 @@ impl Panel {
         }
     }
     fn back_button(&self, c: &mut Canvas, title: &str, action: Action) {
+        let hover = self.focus == action;
         c.box_fill(
-            18.,
+            16.,
             12.,
             34.,
-            32.,
-            10.,
-            if self.focus == action {
-                0xff495363
-            } else {
-                0xff363e4b
-            },
-        );
-        for (x, y) in [(36., 22.), (36., 34.)] {
-            c.line(30., 28., x, y, 1.8, WHITE)
-        }
-        c.line(30., 28., 41., 28., 1.8, WHITE);
-        c.label(title, 64., 28., 260., 17, true, false, WHITE);
-    }
-
-    fn menu_preview(&self, c: &mut Canvas) {
-        c.heading("Menu bar", 68.);
-        c.end("Click to customize", 370., 68., 189., 12, DIM);
-        c.box_fill(20., 87., 350., 76., 16., 0x32bed6ff);
-        c.box_fill(21., 88., 348., 74., 15., 0xff212630);
-        let s = self.config;
-        let values = s.bar(&self.data);
-        let visible = values.iter().filter(|v| !v.is_empty()).count();
-        let show_logo = s.logo || visible == 0;
-        if self.focus == Action::Logo {
-            c.box_fill(29., 103., 39., 44., 11., 0xff404857)
-        }
-        if show_logo {
-            c.logo(36., 113.);
-        } else {
-            c.arc(37., 113., 23., 0., 360., 1.2, DIM);
-            c.line(43., 124.5, 54., 124.5, 1.3, DIM);
-            c.line(48.5, 119., 48.5, 130., 1.3, DIM)
-        }
-        for (i, value) in values.iter().enumerate() {
-            let y = 108. + 34. * i as f32;
-            let focus = self.focus == Action::EditLine(i);
-            if focus {
-                c.box_fill(209., y - 15., 152., 30., 8., 0xff394457)
-            }
-            c.text(if i == 0 { "Top" } else { "Bottom" }, 217., y, 52., 11, DIM);
-            c.end(
-                if s.lines[i] == 0 {
-                    "Hidden"
-                } else {
-                    Settings::CHOICES[s.lines[i]]
-                },
-                349.,
-                y,
-                90.,
-                12,
-                if focus { WHITE } else { ICE },
-            );
-            if !value.is_empty() {
-                c.label(
-                    value,
-                    76.,
-                    if visible == 1 {
-                        125.
-                    } else {
-                        112. + i as f32 * 26.
-                    },
-                    119.,
-                    if visible == 1 { 20 } else { 16 },
-                    true,
-                    false,
-                    if focus { ICE } else { WHITE },
-                )
-            }
-        }
-        c.box_fill(201., 99., 1., 52., 0., 0xff434954);
-    }
-    fn preferences(&self, c: &mut Canvas) {
-        if let Some(i) = self.edit_line {
-            self.back_button(
-                c,
-                if i == 0 { "Top value" } else { "Bottom value" },
-                Action::Menu,
-            );
-            self.menu_preview(c);
-            c.text(
-                "Choose what appears in the menu bar",
-                20.,
-                190.,
-                340.,
-                13,
-                DIM,
-            );
-            for (j, name) in Settings::CHOICES.iter().enumerate() {
-                let y = 228. + 42. * j as f32;
-                let on = self.config.lines[i] == j;
-                if on || self.focus == Action::Choose(j) {
-                    c.box_fill(
-                        20.,
-                        y - 19.,
-                        350.,
-                        38.,
-                        10.,
-                        if on { 0xff334967 } else { 0xff333944 },
-                    );
-                }
-                c.text(
-                    if j == 0 { "Hide this value" } else { name },
-                    34.,
-                    y,
-                    228.,
-                    14,
-                    if on { ICE } else { WHITE },
-                );
-                c.arc(337., y - 7., 14., 0., 360., 1.3, if on { ICE } else { DIM });
-                if on {
-                    c.box_fill(340., y - 4., 8., 8., 4., ICE)
-                }
-            }
-            return;
-        }
-        self.back_button(c, "Settings", Action::Menu);
-        if MAC_EDITOR {
-            self.menu_preview(c)
-        }
-        let s = self.config;
-        let y = Self::controls_y();
-        c.heading("Window", y);
-        for (i, (action, label, on)) in [
-            (Action::Floating, "Floating window", s.floating),
-            (
-                Action::KeepIcon,
-                if MAC_EDITOR {
-                    "Keep in menu bar"
-                } else {
-                    "Keep in system tray"
-                },
-                s.icon_visible(),
-            ),
-            (Action::Startup, "Launch at login", self.startup),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cy = y + 40. + i as f32 * 42.;
-            let disabled = action == Action::KeepIcon && !s.floating;
-            if self.focus == action && !disabled {
-                c.box_fill(12., cy - 19., 366., 38., 10., 0x13ffffff)
-            }
-            c.text(label, 20., cy, 240., 14, if disabled { DIM } else { WHITE });
-            c.box_fill(
-                332.,
-                cy - 10.,
-                38.,
-                20.,
-                10.,
-                if disabled {
-                    0xff46505d
-                } else if on {
-                    0xff67adeb
-                } else {
-                    0xff454b55
-                },
-            );
-            c.box_fill(
-                if on { 352. } else { 334. },
-                cy - 8.,
-                16.,
-                16.,
-                8.,
-                if disabled { DIM } else { WHITE },
-            );
-        }
-        c.text("Opacity", 20., y + 167., 125., 14, WHITE);
-        self.segments(c, y + 167., &[76, 82, 88, 94, 100], s.opacity as u64, true);
-        c.box_fill(20., y + 197., 350., 1., 0., RULE);
-        let sync = y + 226.;
-        c.heading("Device sync", sync);
-        c.end("Click fields to paste", 370., sync, 171., 12, DIM);
-        for (i, (label, value, action)) in [
-            (
-                "Server",
-                if self.link.address.is_empty() {
-                    "Paste address"
-                } else {
-                    &self.link.address
-                },
-                Action::Address,
-            ),
-            (
-                "Secret",
-                if self.link.secret.is_empty() {
-                    "Paste secret"
-                } else {
-                    "••••••••••••"
-                },
-                Action::Secret,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cy = sync + 42. + i as f32 * 44.;
-            c.text(label, 20., cy, 90., 14, WHITE);
-            c.box_fill(
-                111.,
-                cy - 17.,
-                259.,
-                34.,
-                9.,
-                if self.focus == action {
-                    0xff363e4b
-                } else {
-                    0x670d1016
-                },
-            );
-            c.end(value, 358., cy, 237., 13, ICE);
-        }
-        c.text("Interval", 20., sync + 132., 90., 14, WHITE);
-        self.segments(c, sync + 132., &[5, 15, 30, 60], self.link.minutes, false);
-        c.box_fill(
-            20.,
-            sync + 163.,
-            350.,
-            36.,
-            10.,
-            if self.focus == Action::Connect {
-                0xff42648a
-            } else {
-                0xff334b68
-            },
-        );
-        let paired = !self.data.sync.is_empty();
-        c.label(
-            if paired { "Sync now" } else { "Connect" },
-            if paired { 164. } else { 168. },
-            sync + 181.,
-            120.,
-            14,
-            true,
-            false,
-            WHITE,
-        );
-        let msg = if self.data.failed > 0 {
-            format!("{} files unavailable", self.data.failed)
-        } else if self.data.pending > 0 {
-            format!("Indexing · {} files remaining", self.data.pending)
-        } else if !self.message.is_empty() && (self.message != "Connecting…" || !paired) {
-            self.message.clone()
-        } else if paired {
-            self.data.sync.clone()
-        } else {
-            "Local only".to_string()
-        };
-        c.text(&msg, 20., sync + 223., 254., 12, ICE);
-        if paired {
-            c.end(
-                "Disconnect",
-                370.,
-                sync + 223.,
-                92.,
-                12,
-                if self.focus == Action::Disconnect {
-                    WHITE
-                } else {
-                    DIM
-                },
-            );
-        }
-        c.text(
-            "Only daily model totals and costs are shared.",
-            20.,
-            sync + 248.,
-            350.,
-            12,
-            DIM,
-        );
-        let update = crate::updates::state();
-        let cy = y + 509.;
-        c.box_fill(20., cy - 24., 350., 1., 0., RULE);
-        c.text(
-            &update.label(),
-            20.,
-            cy,
-            190.,
-            12,
-            if matches!(update, crate::updates::State::Available(_)) {
-                ICE
-            } else {
-                WHITE
-            },
-        );
-        c.box_fill(
-            213.,
-            cy - 17.,
-            157.,
             34.,
-            9.,
-            if self.focus == Action::Update {
-                0xff44546c
-            } else {
-                0xff343e50
-            },
+            11.,
+            if hover { 0x3a99ccff } else { 0x17c6daff },
         );
-        c.end(
-            update.button(),
-            if matches!(update, crate::updates::State::Available(_)) {
-                314.
-            } else {
-                351.
-            },
-            cy,
-            136.,
-            13,
-            ICE,
-        );
-        let bottom = self.height() - 30.;
-        c.end("Check daily", 318., bottom, 125., 13, DIM);
-        c.box_fill(
-            332.,
-            bottom - 10.,
-            38.,
-            20.,
-            10.,
-            if s.check_daily {
-                0xff67adeb
-            } else {
-                0xff454b55
-            },
-        );
-        c.box_fill(
-            if s.check_daily { 352. } else { 334. },
-            bottom - 8.,
-            16.,
-            16.,
-            8.,
-            WHITE,
-        );
-        c.box_fill(20., self.height() - 59., 350., 1., 0., RULE);
-        c.text(
-            "Quit Tokn",
-            20.,
-            self.height() - 30.,
-            180.,
-            13,
-            if self.focus == Action::Quit {
-                0xffffb1ae
-            } else {
-                WHITE
-            },
-        );
-    }
-    fn segments(&self, c: &mut Canvas, y: f32, values: &[u64], current: u64, opacity: bool) {
-        let w = 259. / values.len() as f32;
-        c.box_fill(111., y - 16., 259., 32., 10., 0x670d1016);
-        for (i, &v) in values.iter().enumerate() {
-            let x = 111. + w * i as f32;
-            let hover = self.focus
-                == if opacity {
-                    Action::Opacity(v as u8)
-                } else {
-                    Action::Interval(v)
-                };
-            if v == current || hover {
-                c.box_fill(
-                    x + 2.,
-                    y - 14.,
-                    w - 4.,
-                    28.,
-                    8.,
-                    if v == current { 0xff444f60 } else { 0xff313946 },
-                );
-            }
-            let label = if opacity {
-                format!("{v}%")
-            } else {
-                format!("{v} min")
-            };
-            c.text(
-                &label,
-                x + if opacity { 11. } else { 12. },
-                y,
-                w - 6.,
-                12,
-                if v == current { WHITE } else { DIM },
-            );
-        }
-    }
-    fn session_history(&mut self, c: &mut Canvas, now: chrono::DateTime<Local>) {
-        let today = now.date_naive();
-        let h = self.height();
-        let rows: Vec<_> = self
-            .data
-            .rows
-            .iter()
-            .filter(|s| {
-                if let Some(d) = self.selected {
-                    return s.activity.contains(&d);
-                }
-                self.range == Period::Total
-                    || s.activity.iter().any(|d| self.range.contains(*d, today))
-            })
-            .collect();
-        let per_page = ((h - 174.) / 52.).floor() as usize;
-        let pages = rows.len().div_ceil(per_page).max(1);
-        self.history_page = self.history_page.min(pages - 1);
-        self.back_button(c, "Sessions", Action::Sessions);
-        let title = self
-            .selected
-            .map(|d| d.format("%b %-d, %Y").to_string())
-            .unwrap_or_else(|| format!("{} sessions", grouped(rows.len() as u64)));
-        c.text(&title, 20., 75., 125., 12, DIM);
-        for (j, p) in Period::ALL.iter().enumerate() {
-            let x = 151. + j as f32 * 73.;
-            let on = self.selected.is_none() && *p == self.range;
-            if on || self.focus == Action::HistoryPeriod(*p) {
-                c.box_fill(
-                    x,
-                    61.,
-                    70.,
-                    28.,
-                    7.,
-                    if on { 0xff445267 } else { 0xff353e4c },
-                );
-            }
-            c.label(
-                p.label(),
-                x + 17.,
-                75.,
-                52.,
-                12,
-                on,
-                false,
-                if on { WHITE } else { DIM },
-            );
-        }
-        c.text("Last active · this device", 20., 110., 210., 11, DIM);
-        c.end("Session tokens", 370., 110., 120., 11, DIM);
-        if rows.is_empty() {
-            c.text("No local sessions in this range", 20., 160., 348., 13, DIM);
-        }
-        for (i, s) in rows
-            .iter()
-            .skip(self.history_page * per_page)
-            .take(per_page)
-            .enumerate()
-        {
-            let y = 126. + i as f32 * 52.;
-            c.box_fill(20., y, 350., 1., 0., RULE);
-            session_icon(c, &mut self.rings, y + 26., s.running(now.timestamp()));
-            c.text(&s.title, 43., y + 16., 224., 13, WHITE);
-            c.end(&count(s.total), 370., y + 16., 90., 13, WHITE);
-            c.text(
-                &format!("{} · {}", s.agent.name(), model(&s.model)),
-                43.,
-                y + 36.,
-                170.,
-                11,
-                DIM,
-            );
-            let date = chrono::DateTime::from_timestamp(s.last, 0)
-                .map(|d| {
-                    d.with_timezone(&Local)
-                        .format("%b %-d, %Y %H:%M")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            c.end(&date, 370., y + 36., 151., 11, DIM);
-        }
-        c.box_fill(20., h - 62., 350., 1., 0., RULE);
-        c.text(
-            "‹  Newer",
-            20.,
-            h - 32.,
-            99.,
-            13,
-            if self.history_page > 0 { ICE } else { DIM },
-        );
-        c.text(
-            &format!("{} / {pages}", self.history_page + 1),
-            164.,
-            h - 32.,
-            108.,
-            12,
-            DIM,
-        );
-        c.end(
-            "Older  ›",
-            370.,
-            h - 32.,
-            99.,
-            13,
-            if self.history_page + 1 < pages {
-                ICE
-            } else {
-                DIM
-            },
-        );
+        let color = if hover { ICE } else { WHITE };
+        c.line(35.5, 23., 29.5, 29., 1.8, color);
+        c.line(29.5, 29., 35.5, 35., 1.8, color);
+        c.label(title, 62., 29., 205., 18, true, false, WHITE);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readable_models_keep_unrecognised_versions_intact() {
+        assert_eq!(model("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
+        assert_eq!(model("claude-opus-4-6"), "Opus 4.6");
+        assert_eq!(model("claude-haiku-4-preview"), "Haiku 4-preview");
+        assert_eq!(model("gpt-5.4-mini"), "GPT-5.4 mini");
+    }
+    #[test]
+    fn disabled_arrows_and_empty_rows_are_inert() {
+        let mut p = Panel::default();
+        let top = p.origin();
+        assert_eq!(p.hit(400., 28.), Action::None);
+        assert_eq!(p.hit(120., top + 49.), Action::None);
+        assert_eq!(p.hit(360., top + 266.), Action::None);
+        assert_eq!(p.hit(333., top + 266.), Action::Older);
+        assert_eq!(p.hit(333., top + 141.), Action::None);
+        p.back = 24;
+        assert_eq!(p.hit(333., top + 266.), Action::None);
+        assert_eq!(p.hit(360., top + 266.), Action::Newer);
+    }
     #[test]
     fn header_and_back_targets_match_drawn_controls() {
         let mut p = Panel::default();
@@ -1563,11 +1159,7 @@ mod tests {
         assert_eq!(p.hit(342., p.height() - 14.), Action::None);
         p.settings = true;
         assert_eq!(p.hit(32., 28.), Action::Menu);
-        assert_eq!(p.hit(312., Panel::controls_y() + 509.), Action::Update);
-        assert_eq!(p.hit(340., p.height() - 30.), Action::DailyChecks);
         assert_eq!(p.hit(345., 28.), Action::Drag);
-        assert_eq!(p.hit(342., Panel::controls_y() + 124.), Action::Startup);
-        assert_eq!(p.hit(291., Panel::controls_y() + 167.), Action::Opacity(94));
         p.settings = false;
         let show_all = p.hit(117., p.origin() + 21.);
         assert_eq!(show_all, Action::Sessions);
@@ -1575,23 +1167,6 @@ mod tests {
         assert!(p.browsing);
         assert_eq!(p.range, Period::Total);
         assert_eq!(p.hit(32., 28.), Action::Sessions);
-        assert!(!p.scroll(0.5));
-        assert!(p.scroll(0.5));
-        assert_eq!(p.history_page, 1);
-    }
-    #[test]
-    fn single_preview_value_stays_selectable_and_hidden_slot_can_be_restored() {
-        let mut p = Panel::default();
-        p.config.lines = [0, 2];
-        assert_eq!(p.preview_hit(44., 125.), Action::Logo);
-        assert_eq!(p.preview_hit(92., 116.), Action::EditLine(1));
-        assert_eq!(p.preview_hit(282., 108.), Action::EditLine(0));
-        p.config.lines = [3, 2];
-        assert_eq!(p.preview_hit(92., 108.), Action::EditLine(0));
-        assert_eq!(p.preview_hit(92., 140.), Action::EditLine(1));
-        p.settings = true;
-        p.edit_line = Some(0);
-        assert_eq!(p.hit(116., 228.), Action::Choose(0));
-        assert_eq!(p.hit(116., 606.), Action::Choose(9));
+        assert!(!p.scroll(1.));
     }
 }

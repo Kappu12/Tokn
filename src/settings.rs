@@ -66,7 +66,7 @@ impl Default for Settings {
             check_daily: true,
             floating: false,
             hide_icon: false,
-            opacity: 94,
+            opacity: 95,
             lines: [1, 2],
             logo: true,
             header: Period::Day,
@@ -77,14 +77,14 @@ impl Settings {
     pub const CHOICES: [&'static str; 10] = [
         "Off",
         "Quota left",
-        "Day tokens",
-        "Month tokens",
+        "Tokens today",
+        "Tokens this month",
         "Total tokens",
-        "Day cost",
-        "Month cost",
+        "Cost today",
+        "Cost this month",
         "Total cost",
-        "Codex left",
-        "Claude left",
+        "Codex quota left",
+        "Claude quota left",
     ];
     pub fn load() -> Self {
         let mut s: Self = fs::read(Roots::default().data.join("settings.json"))

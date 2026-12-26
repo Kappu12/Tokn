@@ -60,29 +60,28 @@ impl Canvas {
             stroke(p, width, col);
         }
     }
+    pub fn polygon(&self, points: &[NSPoint], col: u32) {
+        unsafe {
+            let p = path();
+            let _: () = msg_send![p,moveToPoint:points[0]];
+            for point in &points[1..] {
+                let _: () = msg_send![p,lineToPoint:*point];
+            }
+            let _: () = msg_send![p, closePath];
+            let _: () = msg_send![color(col), setFill];
+            let _: () = msg_send![p, fill];
+        }
+    }
     pub fn logo(&self, x: f32, y: f32) {
         self.mark(x, y, 1., 0xfff6f7fa)
     }
     pub fn mark(&self, x: f32, y: f32, scale: f32, col: u32) {
-        unsafe {
-            let _: () = msg_send![color(col), setFill];
-            for pts in [
-                [(4., 3.), (23., 3.), (20.5, 7.), (1.5, 7.)],
-                [(9., 9.), (15., 9.), (8., 21.), (2., 21.)],
-                [(17., 9.), (21., 9.), (16.5, 17.), (12.5, 17.)],
-            ] {
-                let p = path();
-                for (i, (u, v)) in pts.into_iter().enumerate() {
-                    let at = point(x + u * scale, y + v * scale);
-                    if i == 0 {
-                        let _: () = msg_send![p,moveToPoint:at];
-                    } else {
-                        let _: () = msg_send![p,lineToPoint:at];
-                    }
-                }
-                let _: () = msg_send![p, closePath];
-                let _: () = msg_send![p, fill];
-            }
+        for pts in [
+            [(4., 3.), (23., 3.), (20.5, 7.), (1.5, 7.)],
+            [(9., 9.), (15., 9.), (8., 21.), (2., 21.)],
+            [(17., 9.), (21., 9.), (16.5, 17.), (12.5, 17.)],
+        ] {
+            self.polygon(&pts.map(|(u, v)| point(x + u * scale, y + v * scale)), col);
         }
     }
     pub fn trend(&self, pts: &[NSPoint], y: f32, col: u32) {
@@ -109,8 +108,11 @@ impl Canvas {
         attrs
     }
     pub fn measure(s: &str, size: u8) -> f32 {
+        Canvas.text_width(s, size, true)
+    }
+    pub fn text_width(&mut self, s: &str, size: u8, bold: bool) -> f32 {
         unsafe {
-            let bounds: NSSize = msg_send![&*NSString::from_str(s),sizeWithAttributes:Self::attrs(size,true,0xff000000)];
+            let bounds: NSSize = msg_send![&*NSString::from_str(s),sizeWithAttributes:Self::attrs(size,bold,0xff000000)];
             bounds.width.ceil() as f32
         }
     }
@@ -154,6 +156,11 @@ impl Canvas {
             let _: () = msg_send![&*t,drawAtPoint:point(dx,cy-bounds.height as f32/2.),withAttributes:attrs];
         }
     }
+    pub fn center(&mut self, s: &str, x: f32, cy: f32, w: f32, size: u8, bold: bool, col: u32) {
+        let inset = (w - self.text_width(s, size, bold)).max(0.) / 2.;
+        self.label(s, x + inset, cy, w - inset, size, bold, false, col)
+    }
+
     pub fn text(&mut self, s: &str, x: f32, y: f32, w: f32, size: u8, col: u32) {
         self.label(s, x, y, w, size, false, false, col)
     }

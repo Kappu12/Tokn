@@ -332,14 +332,27 @@ pub fn start(wake: impl Fn(bool) + Send + 'static) {
     }
     thread::spawn(move || {
         let stamp = Roots::default().data.join("update-check");
+        let last_success = || {
+            fs::metadata(&stamp)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .map_or(86400, |d| d.as_secs())
+        };
+        // A successful check is already persisted for the daily schedule.
+        // Show that result after a restart without overriding a new request.
+        if last_success() < 86400 {
+            let mut status = STATUS.lock().unwrap();
+            if matches!(*status, State::Idle) {
+                *status = State::Current;
+                drop(status);
+                wake(false);
+            }
+        }
         let mut last_attempt = None;
         loop {
             let job = if Settings::load().check_daily {
-                let age = fs::metadata(&stamp)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|m| m.elapsed().ok())
-                    .map_or(86400, |d| d.as_secs());
+                let age = last_success();
                 let age = last_attempt.map_or(age, |at: std::time::Instant| at.elapsed().as_secs());
                 let wait = Duration::from_secs(86400u64.saturating_sub(age).max(5));
                 match rx.recv_timeout(wait) {
