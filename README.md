@@ -1,33 +1,135 @@
-# Tokn
+<h1 align="center">
+  <img src="design/icon.png" width="40" height="40" align="top" alt=""> Tokn
+</h1>
 
-Tokn tracks Codex and Claude Code usage from local logs. Open it from the Windows notification area or the macOS menu bar. A server is optional.
+<p align="center">
+  Track <strong>Codex</strong> and <strong>Claude Code</strong> usage from the Windows system tray or macOS menu bar.
+</p>
 
-## Start here
+<p align="center">
+  <a href="#get-started"><strong>Get started</strong></a> &nbsp;·&nbsp;
+  <a href="#dashboard">Dashboard</a> &nbsp;·&nbsp;
+  <a href="#device-sync">Device sync</a> &nbsp;·&nbsp;
+  <a href="#faq">FAQ</a>
+</p>
 
-**Windows** — Run `Tokn.exe`. Find the Tokn icon under **^** by the clock and click it. Click away to hide the dashboard. Use `Tokn.exe --show` to start with the window open. To build from source, install stable Rust and the MSVC C++ build tools, then run `cargo build --release --locked --bins`. The binaries are in `target/release`.
+<p align="center">
+  <a href="design/preview.png">
+    <picture>
+      <source media="(max-width: 640px)" srcset="design/preview.png">
+      <img src="design/dashboard.png" width="890" alt="Tokn showing today's tokens, remaining Codex and Claude limits, recent sessions, model share, an activity calendar and a 45-day trend">
+    </picture>
+  </a>
+  <br>
+  <sub>Windows dashboard with sample data &nbsp;·&nbsp; <a href="design/preview.png">View the full window</a></sub>
+</p>
 
-**macOS** — With stable Rust and the Xcode command line tools installed, run the following in the source directory on your Mac.
+## Get started
+
+Tokn reads local session logs. You don't need a server or an API key.
+
+**Build from source.** There are no prebuilt apps on the [Releases page](https://github.com/Kappu12/Tokn/releases) yet.
+
+1. [Download the source ZIP](https://github.com/Kappu12/Tokn/archive/refs/heads/main.zip) and extract it, or clone this repository.
+2. Install [stable Rust](https://rust-lang.org/tools/install/) and open a terminal in the folder containing `Cargo.toml`.
+3. Follow the [Windows](#windows) or [macOS](#macos) instructions below.
+
+### Windows
+
+Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**.
+
+```powershell
+cargo build --release --locked --bin tokn
+.\target\release\tokn.exe --show
+```
+
+Click the **Tokn** icon near the clock to reopen the dashboard. If it's hidden, click **^** first. Hover over the icon for today's tokens and remaining quota.
+
+### macOS
+
+Install the Xcode Command Line Tools, then run the build script on your Mac.
 
 ```sh
 sh scripts/build-macos.sh
 open dist/Tokn.app
 ```
 
-This creates a locally signed menu bar app. The Apple Silicon target has been type-checked on Windows. The app still needs testing on a Mac.
+The script creates a locally signed menu bar app. The Apple Silicon build has been type-checked on Windows and still needs testing on Mac hardware.
 
-## History and live usage
+## Dashboard
 
-Tokn indexes existing sessions on first launch, including archived and compressed Codex logs. Large histories can take a few minutes. The panel updates as files are indexed. Later launches reuse the local SQLite index and pick up new records.
+Tokn indexes local sessions on first launch, including archived and compressed Codex logs. The panel updates as it reads them. Large histories can take a few minutes the first time.
 
-- Choose **Sessions → History → Total** to browse earlier sessions on this computer. Day and Month filter by dates with activity. Each row shows the full session total, model, last activity and a local title or identifier.
-- Choose **Day**, **Month** or **Total** at the top to change the headline and API estimate. Month starts on the first of this calendar month. Select an activity date to inspect that day's models.
-- Hover over a quota bar for pace, reset time, recorded remaining allowance and daily usage over the last 14 days. Tokn shows the windows the agent reports. Gaps in the readings limit how much usage can be assigned to a particular day.
-- Open **Settings** with the gear. Set opacity, floating mode, icon visibility and launch at login. Enable login after moving the app to its permanent location. The registration points to the current executable.
-- On macOS, click the logo in the menu bar preview to toggle it. Select the top or bottom number to pick a metric or hide the value. Click the row label to restore a hidden number. A single number appears larger and centered. The logo remains available if both values are hidden. On Windows the tray tooltip shows quota and daily tokens.
+| View | What you can do |
+| :--- | :--- |
+| **Tokens** | Choose **Day**, **Month** or **Total** to see token counts and estimated API costs. Month starts on the first of the current month. |
+| **Limits** | Hover over a quota bar for your pace, reset time and 14 days of usage. |
+| **Sessions** | Open **History** to find sessions active in a date range. Each row shows the full session total on this device. |
+| **Model share** | Select a date in the calendar or chart to see which models used the most tokens that day. |
+| **Activity** | Browse the calendar or hover over the 45-day trend to compare daily counts. |
 
-The history view lists usage summaries. Tokn cannot retrieve chats that only exist in the cloud. Codex sources are `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`). Claude Code sources are `projects` and `transcripts` under `CLAUDE_CONFIG_DIR` (default `~/.claude`).
+> [!NOTE]
+> **Total** includes the logs Tokn has indexed and any usage synced from paired devices. It can be lower than your account lifetime total if you switched computers, deleted logs or worked in the cloud.
 
-Claude token counts come from transcripts. For Claude account limits, pass the JSON from a [Claude Code status line](https://code.claude.com/docs/en/statusline) to `tokn --claude-status` on standard input. For example, a shell wrapper can forward that same input to an existing status command. Replace the two paths with your own.
+<details>
+<summary><strong>How to read the quota bars</strong></summary>
+
+The white bar shows the remaining allowance. The blue tick marks the share of time left in the current window. When the bar extends past the tick, you're using quota more slowly than an even pace.
+
+<p align="center">
+  <img src="design/quota.png" width="364" alt="Weekly quota example with 44% remaining, a reset forecast and 14 days of observed usage">
+</p>
+
+Tokn displays the windows each agent reports. Gaps in readings can leave days incomplete. If a reading is stale or there's too little data, Tokn withholds the forecast.
+
+</details>
+
+## Device sync
+
+An optional self-hosted server combines daily totals across computers. Each device sends a random ID and encrypted summaries of token counts by model and estimated costs. Chat text, session titles, paths and quota readings stay on the device.
+
+<details>
+<summary><strong>Pair computers on a trusted network</strong></summary>
+
+1. Build the server with `cargo build --release --locked --bin tokn-server`. Linux builds also need a C compiler, pkg-config and OpenSSL development headers.
+2. Copy the server from `target/release` to a private, persistent folder. From that folder run `.\tokn-server.exe --lan` on Windows or `./tokn-server --lan` on macOS or Linux.
+3. Keep the server running. In each app, open **Settings → Device sync**. Copy the server's private IP and click **Paste address**. Copy the pairing secret from the terminal and click **Paste secret**.
+4. Choose an interval and click **Connect**. Once indexing finishes, Tokn syncs at startup and every 15 minutes by default. Choose 5, 15, 30 or 60 minutes, or click **Sync now**.
+
+**Count each log once.** Devices add their totals together. Indexing the same copied logs on two paired computers counts that usage twice.
+
+**Keep the server private.** It listens on `127.0.0.1:7319` by default. The `--lan` flag binds all IPv4 interfaces. Restrict inbound access to trusted devices. Plain HTTP exposes a reusable authorization header. For remote access, keep the server on loopback behind an HTTPS reverse proxy and paste the full HTTPS origin. Never expose port 7319 directly to the internet.
+
+Set `TOKN_BIND` to change the listening address or `TOKN_SERVER_DATA` to change the data folder (default `./tokn-data`). Reuse that folder on restart. Run `tokn-server --secret` with the same configuration to show the pairing secret again.
+
+**Disconnect** clears the saved connection on that device. The server retains the last snapshot for each device, up to 16 devices. Protect the server folder and paired computers because they hold the shared secret.
+
+</details>
+
+## FAQ
+
+<details>
+<summary><strong>Where does Tokn read and store data?</strong></summary>
+
+| Data | Default location |
+| --- | --- |
+| Codex logs | `~/.codex/sessions` and `~/.codex/archived_sessions` |
+| Claude Code logs | `~/.claude/projects` and `~/.claude/transcripts` |
+| Tokn on Windows | `%LOCALAPPDATA%\Tokn` |
+| Tokn on macOS | `~/Library/Application Support/Tokn` |
+
+Override the log roots with `CODEX_HOME` or `CLAUDE_CONFIG_DIR`. Set `TOKN_DATA` to choose where Tokn stores its settings, SQLite index and any pairing secret.
+
+Tokn reuses its index on later launches and keeps summaries after old logs rotate out. To rebuild from the logs that still exist, quit Tokn and move `usage.sqlite`, `usage.sqlite-wal` and `usage.sqlite-shm` to a backup folder. Keep `device.id` in place to preserve the same sync identity.
+
+</details>
+
+<details>
+<summary><strong>Why do I see Claude tokens but no Claude limits?</strong></summary>
+
+Transcripts supply token counts. For account limits, pass the JSON from a [Claude Code status line](https://code.claude.com/docs/en/statusline) to `tokn --claude-status` on standard input.
+
+This shell wrapper also forwards the input to your existing status command. Replace both paths with your own.
 
 ```sh
 #!/bin/sh
@@ -36,30 +138,53 @@ printf '%s' "$payload" | /path/to/Tokn.app/Contents/MacOS/Tokn --claude-status
 printf '%s' "$payload" | /path/to/existing-status-command
 ```
 
-Tokn saves only quota readings from that input. It leaves agent configuration alone.
+Tokn saves only quota readings from this input and leaves the agent configuration alone.
 
-Dollar values estimate standard short-context API usage using a [local price table](src/pricing.rs) based on [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change. Estimates exclude subscription fees, special processing tiers and tool charges. The dollar figure includes only usage with a known rate and token breakdown. It is hidden when no recorded usage can be priced.
+</details>
 
-## App updates
+<details>
+<summary><strong>How does Tokn estimate cost?</strong></summary>
 
-In Settings, choose **Check for updates** or leave **Check daily** enabled. Checks use the public GitHub Releases endpoint with no account, usage data or sync credentials. When a newer stable build is ready, the gear shows a dot. Select **Update** to download, verify and restart Tokn. The app folder must be writable. Settings and usage history live separately.
+The dollar figure estimates what the recorded tokens would cost at standard short-context API rates. The [local price table](src/pricing.rs) uses [OpenAI pricing](https://developers.openai.com/api/docs/pricing) and [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change.
 
-For maintainers, match the package version in `Cargo.toml` to a stable release tag such as `v1.2.3`. Attach the release build for each supported architecture. On Windows, name the executable `tokn-windows-x86_64.exe` or `tokn-windows-aarch64.exe`. The macOS build script creates `dist/tokn-macos-aarch64.zip` or `dist/tokn-macos-x86_64.zip` for the host architecture. Tokn checks the [GitHub release asset](https://docs.github.com/en/rest/releases/assets) size and SHA-256 digest before installation. It skips source-only releases, missing checksums, prereleases and older versions. The checksum relies on the publishing account and GitHub. On macOS, Tokn also verifies the bundle signature.
+Tokn includes only usage with a known rate and token breakdown. It hides the estimate if none of the recorded usage can be priced. Subscription fees, special processing tiers and tool charges are excluded.
 
-## Optional device sync
+</details>
 
-1. On a computer you trust, open a terminal in a persistent, private directory. Run `.\tokn-server.exe --lan` on Windows or `./tokn-server --lan` on macOS or Linux. To build just the server, run `cargo build --release --locked --bin tokn-server`. Linux builds need a C compiler, pkg-config and OpenSSL development headers.
-2. Keep the server running. In each app, open **Settings → Device sync**. Copy the server's private IP (for example `192.168.1.20`) and click **Paste address**. Copy the pairing secret printed in the terminal and click **Paste secret**.
-3. Pick an interval and click **Connect**. Repeat on the other device with the same address and secret. Click **Sync now** to refresh on demand. **Disconnect** stops syncing that device and clears its saved connection.
+<details>
+<summary><strong>Can I keep the panel open or launch it at login?</strong></summary>
 
-After the local index is ready, paired devices sync on startup and every 15 minutes by default. Choose 5, 15, 30 or 60 minutes. The app skips unchanged uploads during a run. It sends a random device ID and encrypted summaries of daily model counts and API estimates. Sessions, chat text, titles, file paths and quota readings stay local. Devices add their totals together. Indexing the same copied logs on two devices will count that usage twice.
+Open **Settings** with the gear. Enable **Floating window** to keep the panel open when you click away. You can also adjust opacity and icon visibility. Move the app to its permanent folder before enabling **Launch at login**, which saves the current executable path.
 
-The server listens on `127.0.0.1:7319` by default. `--lan` binds all IPv4 interfaces. Use it only on a trusted private network and restrict inbound access to your devices. HTTP exposes the reusable authorization header to anyone who can intercept traffic. For remote use, keep the server on loopback behind an HTTPS reverse proxy and paste the full HTTPS origin. Do not expose port 7319 to the internet.
+On macOS, click the logo in the menu bar preview to toggle it. Select the top or bottom value to change or hide its metric. Click a row label to restore a hidden value. A single visible value appears larger. If both are hidden, the logo stays visible.
 
-Set `TOKN_BIND` to override the listener or `TOKN_SERVER_DATA` to set the storage directory (default `./tokn-data`). Reuse the same directory on restart. Run `tokn-server --secret` in that directory's parent to display the key again. Protect the server directory and paired computers. They hold the shared secret. The server keeps one snapshot per device, up to 16. Disconnecting leaves earlier snapshots on the server.
+</details>
 
-## Local storage and checks
+<details>
+<summary><strong>How do updates work?</strong></summary>
 
-Settings, the usage index and any pairing secret live in `%LOCALAPPDATA%\Tokn` on Windows or `~/Library/Application Support/Tokn` on macOS. Set `TOKN_DATA` to override. The index retains summaries after source logs rotate. To rebuild from only currently available files, quit Tokn and move `usage.sqlite` and its `-wal` and `-shm` companions out of that directory. Keep `device.id` to preserve the same sync identity.
+Choose **Settings → Check for updates** or leave **Check daily** enabled. Tokn queries GitHub Releases without sending account details, usage data or sync credentials.
 
-Run `cargo test --locked` to check collection, pricing, quota projections and the two-client relay. See [the implementation notes](PLAN.md) for design decisions and remaining checks.
+A dot on the gear signals an available update. Click **Update** to download, verify and restart Tokn. The app folder must be writable. Settings and usage history live separately.
+
+</details>
+
+## Development
+
+Run `cargo test --locked` to check log collection, pricing, quota projections and the two-client relay. See the [implementation notes](PLAN.md) for design decisions and remaining platform checks.
+
+<details>
+<summary><strong>Publish a release</strong></summary>
+
+Match the version in [Cargo.toml](Cargo.toml) to a stable tag such as `v1.2.3`. Attach one build per supported architecture.
+
+| Platform | x86-64 | ARM64 |
+| --- | --- | --- |
+| Windows | `tokn-windows-x86_64.exe` | `tokn-windows-aarch64.exe` |
+| macOS | `tokn-macos-x86_64.zip` | `tokn-macos-aarch64.zip` |
+
+The [macOS build script](scripts/build-macos.sh) writes the host architecture's archive to `dist/`. Tokn checks the [GitHub asset](https://docs.github.com/en/rest/releases/assets) size and SHA-256 digest before installation. The checksum relies on GitHub and the publishing account. On macOS, Tokn also verifies the bundle signature.
+
+The updater skips prereleases, older versions and releases without a compatible binary and checksum.
+
+</details>
