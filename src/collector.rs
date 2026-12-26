@@ -350,6 +350,7 @@ struct Index {
     history: History,
     invalid_history: bool,
     entries: HashMap<PathBuf, Entry>,
+    running_order: HashMap<(Agent, String), usize>,
     failed: HashSet<PathBuf>,
     pending: HashSet<PathBuf>,
     names: HashMap<String, String>,
@@ -357,7 +358,7 @@ struct Index {
     cache: Option<Connection>,
 }
 impl Index {
-    fn snapshot(&self, roots: &Roots) -> Snapshot {
+    fn snapshot(&mut self, roots: &Roots) -> Snapshot {
         let now = Local::now().timestamp();
         let mut out = Snapshot {
             pending: self.pending.len(),
@@ -383,7 +384,8 @@ impl Index {
             }
         }
         let mut quota = None;
-        for e in selected.values() {
+        let mut running = Vec::new();
+        for ((_, id), e) in selected {
             let s = &e.session;
             if e.agent == Agent::Codex
                 && s.limit_at > 0
@@ -415,8 +417,18 @@ impl Index {
                 }
             }
             let title = self.names.get(&s.id).unwrap_or(&s.title);
-            out.rows.push(Row {
-                activity: s.days.keys().copied().collect(),
+            // The first usage record may arrive well after a session starts or resumes.
+            let mut activity: Vec<_> = s.days.keys().copied().collect();
+            if let Some(last) = chrono::DateTime::from_timestamp(s.last, 0)
+                && s.last > 0
+            {
+                let day = last.with_timezone(&Local).date_naive();
+                if let Err(at) = activity.binary_search(&day) {
+                    activity.insert(at, day);
+                }
+            }
+            let row = Row {
+                activity,
                 agent: e.agent,
                 title: if title.is_empty() {
                     format!(
@@ -431,11 +443,29 @@ impl Index {
                 total: s.total,
                 last: s.last,
                 active: s.active,
-            });
+            };
+            if row.running(now) {
+                let key = (e.agent, id.into_owned());
+                let rank = self.running_order.get(&key).copied().unwrap_or(usize::MAX);
+                running.push((rank, key, row));
+            } else {
+                out.rows.push(row);
+            }
         }
         self.history.apply(&mut out);
-        out.rows
-            .sort_by_key(|r| std::cmp::Reverse((r.running(now), r.last)));
+        out.rows.sort_by_key(|r| std::cmp::Reverse(r.last));
+
+        // Token updates change last activity, but must not rotate the visible three.
+        // Keep existing runs in order, then append newly observed runs, newest first.
+        running.sort_by_key(|(rank, _, row)| (*rank, std::cmp::Reverse(row.last)));
+        self.running_order.clear();
+        out.rows.splice(
+            0..0,
+            running.into_iter().enumerate().map(|(i, (_, key, row))| {
+                self.running_order.insert(key, i);
+                row
+            }),
+        );
         if let Some(s) = quota
             && !s.limits.is_empty()
         {
@@ -712,5 +742,72 @@ impl io::Read for MacFrames {
                 Some(ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?);
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_sessions_keep_their_slots_until_they_finish() {
+        let mut index = Index::default();
+        let roots = Roots {
+            data: std::env::temp_dir().join(format!("tokn-empty-{}", std::process::id())),
+            ..Roots::default()
+        };
+        let now = Local::now().timestamp();
+        let add = |index: &mut Index, name: &str, agent, last, active| {
+            let mut session = Session::default();
+            session.id = name.into();
+            session.model = name.into();
+            session.title = "Same title".into();
+            session.last = last;
+            session.active = active;
+            index.entries.insert(
+                name.into(),
+                Entry {
+                    agent,
+                    session: Arc::new(session),
+                    stamp: Stamp {
+                        len: 1,
+                        modified: last,
+                        created: 0,
+                    },
+                },
+            );
+        };
+        let order = |index: &mut Index| {
+            index
+                .snapshot(&roots)
+                .rows
+                .into_iter()
+                .map(|r| r.model)
+                .collect::<Vec<_>>()
+        };
+        add(&mut index, "a", Agent::Codex, now - 20, true);
+        add(&mut index, "b", Agent::Claude, now - 25, true);
+        add(&mut index, "c", Agent::Codex, now - 30, true);
+        add(&mut index, "d", Agent::Codex, now - 35, true);
+        assert_eq!(order(&mut index), ["a", "b", "c", "d"]);
+        add(&mut index, "d", Agent::Codex, now - 5, true);
+        add(&mut index, "b", Agent::Claude, now - 4, true);
+        add(&mut index, "e", Agent::Codex, now - 3, true);
+        assert_eq!(order(&mut index), ["a", "b", "c", "d", "e"]);
+        add(&mut index, "b", Agent::Claude, now - 2, false);
+        assert_eq!(order(&mut index), ["a", "c", "d", "e", "b"]);
+        add(&mut index, "a", Agent::Codex, now - 1, false);
+        assert_eq!(order(&mut index), ["c", "d", "e", "a", "b"]);
+        add(&mut index, "b", Agent::Claude, now, true);
+        let snap = index.snapshot(&roots);
+        assert_eq!(
+            snap.rows[3].activity,
+            [chrono::DateTime::from_timestamp(now, 0)
+                .unwrap()
+                .with_timezone(&Local)
+                .date_naive()]
+        );
+        assert!(snap.days.is_empty());
+        assert_eq!(order(&mut index), ["c", "d", "e", "b", "a"]);
     }
 }

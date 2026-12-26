@@ -50,13 +50,23 @@ fn duration(t: u64) -> String {
     }
     format!("{}m", t / 60)
 }
+fn session_icon(c: &mut Canvas, rings: &mut Vec<f32>, cy: f32, running: bool) {
+    if running {
+        rings.push(cy);
+    } else {
+        c.arc(21., cy - 5.5, 11., 0., 360., 1.2, DIM);
+        c.line(26.5, cy - 3., 26.5, cy, 1., DIM);
+        c.line(26.5, cy, 29., cy + 1., 1., DIM);
+    }
+}
+
 fn reading(l: &Limit, now: i64) -> (Option<f32>, [String; 3]) {
     let left = l
         .reset
         .and_then(|t| u64::try_from(t - now).ok())
         .filter(|t| *t > 0);
     let expired = l.reset.is_some_and(|t| t <= now);
-    let stale = now - l.observed > 900 || expired;
+    let stale = l.stale(now);
     let window = l.minutes.zip(left).map(|(m, t)| FixedWindow {
         duration: Duration::from_secs(m as u64 * 60),
         until_reset: Duration::from_secs(t),
@@ -474,7 +484,7 @@ impl Panel {
             return;
         }
         if self.browsing {
-            self.session_history(c);
+            self.session_history(c, now);
             return;
         }
         c.logo(18., 16.);
@@ -592,9 +602,7 @@ impl Panel {
                 false,
                 WHITE,
             );
-            let stale = windows
-                .iter()
-                .any(|l| time - l.observed > 900 || l.reset.is_some_and(|t| t <= time));
+            let stale = windows.iter().any(|l| l.stale(time));
             c.end(
                 if stale {
                     "Last known · remaining"
@@ -663,7 +671,7 @@ impl Panel {
         }
         c.heading("Sessions", y + 21.);
         c.text(
-            "History  ›",
+            "Show all  ›",
             92.,
             y + 21.,
             84.,
@@ -693,13 +701,7 @@ impl Panel {
         }
         for (i, s) in data.rows.iter().take(3).enumerate() {
             let cy = y + 49. + 24. * i as f32;
-            if s.running(time) {
-                self.rings.push(cy)
-            } else {
-                c.arc(21., cy - 5.5, 11., 0., 360., 1.2, DIM);
-                c.line(26.5, cy - 3., 26.5, cy, 1., DIM);
-                c.line(26.5, cy, 29., cy + 1., 1., DIM);
-            }
+            session_icon(c, &mut self.rings, cy, s.running(time));
             let hovered = self.focus == Action::Row(i);
             if hovered {
                 tooltip = Some((
@@ -1435,8 +1437,8 @@ impl Panel {
             );
         }
     }
-    fn session_history(&mut self, c: &mut Canvas) {
-        let today = Local::now().date_naive();
+    fn session_history(&mut self, c: &mut Canvas, now: chrono::DateTime<Local>) {
+        let today = now.date_naive();
         let h = self.height();
         let rows: Vec<_> = self
             .data
@@ -1453,7 +1455,7 @@ impl Panel {
         let per_page = ((h - 174.) / 52.).floor() as usize;
         let pages = rows.len().div_ceil(per_page).max(1);
         self.history_page = self.history_page.min(pages - 1);
-        self.back_button(c, "Session history", Action::Sessions);
+        self.back_button(c, "Sessions", Action::Sessions);
         let title = self
             .selected
             .map(|d| d.format("%b %-d, %Y").to_string())
@@ -1496,13 +1498,14 @@ impl Panel {
         {
             let y = 126. + i as f32 * 52.;
             c.box_fill(20., y, 350., 1., 0., RULE);
-            c.text(&s.title, 20., y + 16., 247., 13, WHITE);
+            session_icon(c, &mut self.rings, y + 26., s.running(now.timestamp()));
+            c.text(&s.title, 43., y + 16., 224., 13, WHITE);
             c.end(&count(s.total), 370., y + 16., 90., 13, WHITE);
             c.text(
                 &format!("{} · {}", s.agent.name(), model(&s.model)),
-                20.,
+                43.,
                 y + 36.,
-                200.,
+                170.,
                 11,
                 DIM,
             );
@@ -1566,7 +1569,11 @@ mod tests {
         assert_eq!(p.hit(342., Panel::controls_y() + 124.), Action::Startup);
         assert_eq!(p.hit(291., Panel::controls_y() + 167.), Action::Opacity(94));
         p.settings = false;
-        p.browsing = true;
+        let show_all = p.hit(117., p.origin() + 21.);
+        assert_eq!(show_all, Action::Sessions);
+        p.select(show_all);
+        assert!(p.browsing);
+        assert_eq!(p.range, Period::Total);
         assert_eq!(p.hit(32., 28.), Action::Sessions);
         assert!(!p.scroll(0.5));
         assert!(p.scroll(0.5));

@@ -32,6 +32,9 @@ pub struct Limit {
     pub observed: i64,
 }
 impl Limit {
+    pub fn stale(&self, now: i64) -> bool {
+        now.saturating_sub(self.observed) > 900 || self.reset.is_some_and(|t| t <= now)
+    }
     pub fn label(&self) -> String {
         match self.minutes {
             Some(10080) => "Weekly".into(),

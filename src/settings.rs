@@ -104,6 +104,9 @@ impl Settings {
         }
     }
     pub fn bar(self, data: &Snapshot) -> [String; 2] {
+        self.bar_at(data, Local::now().timestamp())
+    }
+    fn bar_at(self, data: &Snapshot, now: i64) -> [String; 2] {
         self.lines.map(|choice| match choice {
             2..=4 => crate::panel::count(Period::ALL[choice - 2].total(data).0),
             5..=7 => Period::ALL[choice - 5].total(data).1,
@@ -114,15 +117,53 @@ impl Settings {
                     choice == 1 || agent.name() == if choice == 8 { "Codex" } else { "Claude" }
                 })
                 .flat_map(|(_, ls)| ls)
-                .filter(|l| l.reset.is_none_or(|t| t > Local::now().timestamp()))
-                .map(|w| 100. - w.used)
-                .reduce(f64::min)
-                .map(|p| format!("{p:.0}%"))
+                .filter(|l| l.reset.is_none_or(|t| t > now))
+                .max_by(|a, b| a.used.total_cmp(&b.used).then(a.observed.cmp(&b.observed)))
+                .map(|w| {
+                    let left = 100. - w.used;
+                    if !w.stale(now) {
+                        format!("{left:.0}%")
+                    } else if cfg!(target_os = "macos") {
+                        format!("◷ {left:.0}%")
+                    } else {
+                        format!("{left:.0}% (last known)")
+                    }
+                })
                 .unwrap_or_default(),
             _ => String::new(),
         })
     }
     pub fn icon_visible(self) -> bool {
         !self.floating || !self.hide_icon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokn::usage::{Agent, Limit};
+
+    #[test]
+    fn tray_distinguishes_stale_expired_and_refreshed_readings() {
+        let mut data = Snapshot::default();
+        let settings = Settings::default();
+        data.limits.push((
+            Agent::Codex,
+            vec![Limit {
+                used: 98.,
+                observed: 100,
+                reset: Some(2000),
+                minutes: Some(10080),
+            }],
+        ));
+        assert_eq!(settings.bar_at(&data, 1000)[0], "2%");
+        let stale = settings.bar_at(&data, 1001);
+        assert!(stale[0].contains("2%") && stale[0] != "2%");
+        assert_eq!(settings.bar_at(&data, 2000)[0], "");
+        let w = &mut data.limits[0].1[0];
+        w.observed = 2001;
+        w.used = 0.;
+        w.reset = Some(9000);
+        assert_eq!(settings.bar_at(&data, 2001)[0], "100%");
     }
 }

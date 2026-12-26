@@ -265,7 +265,7 @@ unsafe fn paint(hwnd: HWND) {
                     KillTimer(hwnd, TRANSITION);
                 }
             }
-            if !app.panel.rings.is_empty() && r.top as f32 <= (app.panel.height() - 412.) * scale {
+            if !app.panel.rings.is_empty() && (r.left as f32) < 36. * scale {
                 let c = Canvas::new(dc, scale);
                 let angle = if app.motion {
                     (app.start.elapsed().as_secs_f32() * 310.) % 360.
@@ -488,13 +488,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == ANIMATE => {
-            let rect = with(|a| RECT {
-                left: (17. * a.scale) as i32,
-                top: ((a.panel.height() - 490.) * a.scale) as i32,
-                right: (36. * a.scale) as i32,
-                bottom: ((a.panel.height() - 421.) * a.scale) as i32,
+            with(|a| {
+                for &cy in &a.panel.rings {
+                    let rect = RECT {
+                        left: (17. * a.scale) as i32,
+                        top: ((cy - 9.) * a.scale) as i32,
+                        right: (36. * a.scale).ceil() as i32,
+                        bottom: ((cy + 9.) * a.scale).ceil() as i32,
+                    };
+                    InvalidateRect(hwnd, &rect, 0);
+                }
             });
-            InvalidateRect(hwnd, &rect, 0);
         }
         WM_TIMER if wp == CLOCK => update(hwnd),
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 => {
@@ -573,7 +577,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     hide(hwnd)
                 }
             }
-            VK_TAB => {
+            VK_TAB if with(|a| !a.panel.browsing && !a.panel.settings) => {
                 let next = with(|a| {
                     let actions: Vec<_> = a
                         .panel
@@ -591,7 +595,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 });
                 focus(hwnd, next);
             }
-            VK_LEFT | VK_RIGHT | VK_HOME => {
+            VK_LEFT | VK_RIGHT | VK_HOME if with(|a| a.panel.browsing && !a.panel.settings) => {
+                with(|a| match wp as u16 {
+                    VK_HOME => a.panel.history_page = 0,
+                    key => a.panel.select(Action::HistoryPage(key == VK_RIGHT)),
+                });
+                transition(hwnd);
+            }
+            VK_LEFT | VK_RIGHT | VK_HOME if with(|a| !a.panel.settings) => {
                 with(|app| {
                     let p = &mut app.panel;
                     let today = chrono::Local::now().date_naive();

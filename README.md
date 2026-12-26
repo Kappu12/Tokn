@@ -64,7 +64,7 @@ Tokn indexes local sessions on first launch, including archived and compressed C
 | :--- | :--- |
 | **Tokens** | Choose **Day**, **Month** or **Total** to see token counts and estimated API costs. Month starts on the first of the current month. |
 | **Limits** | Hover over a quota bar for your pace, reset time and 14 days of usage. |
-| **Sessions** | Open **History** to find sessions active in a date range. Each row shows the full session total on this device. |
+| **Sessions** | Open **Show all** to filter sessions by date. A spinning ring marks a running session and a clock marks an idle one. Each row shows the full session total on this device. |
 | **Model share** | Select a date in the calendar or chart to see which models used the most tokens that day. |
 | **Activity** | Browse the calendar or hover over the 45-day trend to compare daily counts. |
 
@@ -80,7 +80,7 @@ The white bar shows the remaining allowance. The blue tick marks the share of ti
   <img src="design/quota.png" width="364" alt="Weekly quota example with 44% remaining, a reset forecast and 14 days of observed usage">
 </p>
 
-Tokn displays the windows each agent reports. Gaps in readings can leave days incomplete. If a reading is stale or there's too little data, Tokn withholds the forecast.
+Tokn displays the windows each agent reports. Codex readings refresh when local logs report new usage. A reset can take until your next message to appear. After 15 minutes without a fresh reading, the tray marks the value as last known and the Mac menu bar shows a clock. Gaps in readings can leave days incomplete. If a reading is stale or there's too little data, Tokn withholds the forecast.
 
 </details>
 
