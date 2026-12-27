@@ -12,7 +12,7 @@ Local history groups recognized copies of a session by identity. The index store
 
 ## Quotas
 
-Only display supplied quota windows. Use recent observations of a fixed window to compare consumption with elapsed time. Delay projections early in the window and suppress them for missing or stale data. Daily bars use changes in observed usage. Never infer account allowances from token counts.
+Only display supplied quota windows. Use the rate since reset for the first observation. For later readings, weight interval rates by elapsed time and give more weight to recent activity. The weights halve every fourteenth of the window, capped at 12 hours. Withhold forecasts when the latest reading is stale. Use only samples from the same agent and reset window. Daily bars use changes in observed usage. Never infer account allowances from token counts.
 
 ## Sync
 

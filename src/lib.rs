@@ -2,6 +2,7 @@
 //!
 //! The caller supplies the provider's usage percentage, never a token estimate.
 
+use crate::usage::Limit;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -9,7 +10,6 @@ pub enum Pace {
     Unavailable,
     Unused,
     Exhausted,
-    TooEarly,
     Close,
     OnTrack { remaining_at_reset_pct: f64 },
     Fast { until_exhaustion: Duration },
@@ -31,6 +31,39 @@ pub struct FixedWindow {
 /// Pass None for a rolling window or unknown reset time. Stale data never
 /// produces a forecast, even when the previous reading showed full usage.
 pub fn quota_pace(used_pct: f64, window: Option<FixedWindow>, stale: bool) -> Reading {
+    estimate(used_pct, window, stale, Duration::ZERO, |_| None)
+}
+
+/// History is sorted by observation time for one agent. Fit the rate through
+/// the latest observation, then count down from it between provider updates.
+pub fn quota_forecast(current: &Limit, history: &[Limit], now: i64) -> Reading {
+    let window = current
+        .reset
+        .zip(current.minutes)
+        .and_then(|(reset, minutes)| {
+            Some(FixedWindow {
+                duration: Duration::from_secs(u64::from(minutes) * 60),
+                until_reset: Duration::from_secs(
+                    reset.checked_sub(current.observed)?.try_into().ok()?,
+                ),
+            })
+        });
+    estimate(
+        current.used,
+        window,
+        current.stale(now) || current.observed > now,
+        Duration::from_secs(now.abs_diff(current.observed)),
+        |w| recent_rate(current, history, w),
+    )
+}
+
+fn estimate(
+    used_pct: f64,
+    window: Option<FixedWindow>,
+    stale: bool,
+    age: Duration,
+    history_rate: impl FnOnce(FixedWindow) -> Option<f64>,
+) -> Reading {
     let unavailable = Reading {
         tick_pct: None,
         pace: Pace::Unavailable,
@@ -38,43 +71,86 @@ pub fn quota_pace(used_pct: f64, window: Option<FixedWindow>, stale: bool) -> Re
     if stale || !(0.0..=100.0).contains(&used_pct) {
         return unavailable;
     }
-    let Some(FixedWindow {
-        duration,
-        until_reset,
-    }) = window
-    else {
+    let Some(w) = window else {
         return unavailable;
     };
-    if until_reset.is_zero() || until_reset > duration {
+    let FixedWindow {
+        duration,
+        until_reset,
+    } = w;
+    if until_reset <= age || until_reset > duration {
         return unavailable;
     }
 
-    let elapsed = (duration - until_reset).as_secs_f64() / duration.as_secs_f64();
+    let elapsed = (duration - until_reset).as_secs_f64();
     let pace = if used_pct == 0.0 {
         Pace::Unused
     } else if used_pct == 100.0 {
         Pace::Exhausted
-    } else if elapsed < 0.05 {
-        Pace::TooEarly
+    } else if elapsed == 0.0 {
+        Pace::Unavailable
     } else {
-        let projected = used_pct / elapsed;
-        if projected > 102.0 {
-            let seconds = (duration - until_reset).as_secs_f64() * (100.0 - used_pct) / used_pct;
-            Pace::Fast {
-                until_exhaustion: Duration::from_secs_f64(seconds),
-            }
-        } else if projected >= 98.0 {
-            Pace::Close
-        } else {
-            Pace::OnTrack {
-                remaining_at_reset_pct: 100.0 - projected,
-            }
-        }
+        let rate = history_rate(w).unwrap_or(used_pct / elapsed);
+        project(used_pct, rate, until_reset, age)
     };
     Reading {
-        tick_pct: Some(100.0 * (1.0 - elapsed)),
+        tick_pct: Some(100.0 * (until_reset - age).as_secs_f64() / duration.as_secs_f64()),
         pace,
     }
+}
+
+fn project(used: f64, rate: f64, left: Duration, age: Duration) -> Pace {
+    let projected = used + rate * left.as_secs_f64();
+    if projected > 100.0 {
+        Pace::Fast {
+            until_exhaustion: Duration::from_secs_f64((100.0 - used) / rate).saturating_sub(age),
+        }
+    } else if projected >= 98.0 {
+        Pace::Close
+    } else {
+        Pace::OnTrack {
+            remaining_at_reset_pct: 100.0 - projected,
+        }
+    }
+}
+
+// Fit a constant rate to interval slopes by exponentially weighted least squares.
+// Integrate the weight over time so a flood of log events has no extra influence.
+// A weekly window has a 12-hour half-life, a five-hour window about 21 minutes.
+fn recent_rate(current: &Limit, history: &[Limit], window: FixedWindow) -> Option<f64> {
+    if history.is_empty() {
+        return None;
+    }
+    let start = current
+        .observed
+        .checked_sub((window.duration - window.until_reset).as_secs() as i64)?;
+    let half_life = (window.duration.as_secs_f64() / 14.0).min(12.0 * 3600.0);
+    let mut end = current.observed;
+    let mut used = current.used;
+    let mut end_weight = 1.0;
+    let mut weighted_rate = 0.0;
+    let samples = history
+        .iter()
+        .rev()
+        .take_while(|p| p.observed > start)
+        .filter(|p| p.minutes == current.minutes && p.reset == current.reset)
+        .map(|p| (p.observed, p.used));
+    for (time, value) in samples.chain([(start, 0.0)]) {
+        if time >= end || !(0.0..=100.0).contains(&value) {
+            continue;
+        }
+        if time == start && end == current.observed {
+            return None; // A single observation already uses the since-reset rate.
+        }
+        let weight = (-((current.observed - time) as f64) / half_life).exp2();
+        // Treat downward corrections as a flat interval, not negative spending.
+        let prior = value.min(used);
+        weighted_rate += (end_weight - weight) * (used - prior) / (end - time) as f64;
+        end = time;
+        used = prior;
+        end_weight = weight;
+    }
+    Some(weighted_rate / (1.0 - end_weight))
 }
 
 #[cfg(test)]
@@ -115,18 +191,118 @@ mod tests {
     }
 
     #[test]
-    fn close_includes_both_thresholds() {
-        for pct in [49.0, 50.0, 51.0] {
+    fn approaching_the_limit_at_reset_is_close() {
+        for pct in [49.0, 50.0] {
             assert_eq!(quota_pace(pct, window(150), false).pace, Pace::Close);
         }
     }
 
     #[test]
-    fn new_windows_wait_before_projecting() {
-        assert_eq!(quota_pace(1.0, window(286), false).pace, Pace::TooEarly);
+    fn new_windows_use_the_rate_since_reset() {
+        assert!(matches!(
+            quota_pace(1.0, window(286), false).pace,
+            Pace::OnTrack { .. }
+        ));
         assert_eq!(quota_pace(5.0, window(285), false).pace, Pace::Close);
         assert_eq!(quota_pace(0.0, window(300), false).pace, Pace::Unused);
         assert_eq!(quota_pace(100.0, window(299), false).pace, Pace::Exhausted);
+    }
+
+    const HOUR: i64 = 3600;
+    fn weekly(hours: i64, used: f64) -> Limit {
+        Limit {
+            observed: hours * HOUR,
+            used,
+            minutes: Some(7 * 24 * 60),
+            reset: Some(168 * HOUR),
+        }
+    }
+
+    #[test]
+    fn early_burst_does_not_dominate_after_four_slower_days() {
+        let current = weekly(120, 80.);
+        let history = [
+            weekly(24, 50.),
+            weekly(48, 57.5),
+            weekly(72, 65.),
+            weekly(96, 72.5),
+        ];
+        let remaining =
+            |samples: &[Limit]| match quota_forecast(&current, samples, current.observed).pace {
+                Pace::OnTrack {
+                    remaining_at_reset_pct,
+                } => remaining_at_reset_pct,
+                other => panic!("expected to stay within quota, got {other:?}"),
+            };
+        let dense = remaining(&history);
+        assert!((4.0..5.1).contains(&dense));
+        // A sparse log representing the same changes must yield the same result.
+        assert!((remaining(&history[..1]) - dense).abs() < 1e-8);
+    }
+
+    #[test]
+    fn recent_acceleration_can_reverse_a_safe_window_average() {
+        let current = weekly(120, 60.);
+        let prev = weekly(108, 30.);
+        assert!(matches!(
+            quota_forecast(&current, &[], current.observed).pace,
+            Pace::OnTrack { .. }
+        ));
+        let r = quota_forecast(&current, &[prev], current.observed);
+        assert!(
+            matches!(r.pace, Pace::Fast { until_exhaustion: t } if (27..31).contains(&(t.as_secs()/3600)))
+        );
+    }
+
+    #[test]
+    fn use_only_matching_prior_readings_and_count_down_from_the_observation() {
+        let current = weekly(4, 25.);
+        let history = [
+            weekly(-1, 90.),
+            Limit {
+                reset: Some(169 * HOUR),
+                ..weekly(2, 24.)
+            },
+            Limit {
+                minutes: Some(300),
+                ..weekly(3, 10.)
+            },
+            weekly(3, f64::NAN),
+            current.clone(),
+            weekly(5, 95.),
+        ];
+        let r = quota_forecast(&current, &history, current.observed + 60);
+        assert_eq!(
+            r.pace,
+            Pace::Fast {
+                until_exhaustion: Duration::from_secs(12 * 3600 - 60)
+            }
+        );
+        assert_eq!(
+            quota_forecast(&current, &history, current.observed + 901).pace,
+            Pace::Unavailable
+        );
+        assert_eq!(
+            quota_forecast(&current, &history, current.observed - 1).pace,
+            Pace::Unavailable
+        );
+        assert_eq!(
+            quota_forecast(&weekly(168, 25.), &history, 168 * HOUR).pace,
+            Pace::Unavailable
+        );
+    }
+
+    #[test]
+    fn duplicate_samples_and_corrections_do_not_inflate_spending() {
+        let current = weekly(120, 80.);
+        let prior = weekly(96, 80.);
+        let once = quota_forecast(&current, std::slice::from_ref(&prior), current.observed);
+        let repeated = quota_forecast(
+            &current,
+            &[prior.clone(), prior, weekly(108, 82.)],
+            current.observed,
+        );
+        assert_eq!(once, repeated);
     }
 
     #[test]

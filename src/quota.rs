@@ -75,8 +75,8 @@ pub fn popup(
         14,
         FG,
     );
-    c.text(&text[0], 28., top + 46., 156., 13, BLUE);
-    c.end(&text[1], 361., top + 46., 185., 11, DIM);
+    c.text(&text[0], 28., top + 46., 187., 13, BLUE);
+    c.end(&text[1], 361., top + 46., 141., 11, DIM);
     c.text("Remaining over time", 28., top + 72., 166., 12, FG);
     c.end(
         &stamp(w.observed, "%b %-d, %H:%M"),

@@ -80,7 +80,9 @@ Tokn indexes local sessions on first launch, including archived and compressed C
 <details>
 <summary><strong>How to read the quota bars</strong></summary>
 
-The white bar shows the remaining allowance. The blue tick marks the share of time left in the current window. When the bar extends past the tick, you're using quota more slowly than an even pace.
+The white bar shows the remaining allowance. The blue tick marks the share of time left in the current window. When the bar extends past the tick, you've used less than an even share of the allowance so far.
+
+The forecast starts with your average since reset and gives more weight to recent usage as readings arrive. After a busy first day, a slower pace can put you back on track even if the bar is still behind the tick. If you're likely to run out before reset, the popup shows how much time you have left.
 
 <p align="center">
   <img src="design/quota.png" width="364" alt="Weekly quota example with 44% remaining, a reset forecast and 14 days of observed usage">

@@ -4,8 +4,7 @@ use crate::canvas::{Canvas, point};
 use crate::settings::{Period, Settings};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use preferences::Page;
-use std::time::Duration;
-use tokn::{FixedWindow, Pace, collector::Snapshot, quota_pace, usage::Limit};
+use tokn::{Pace, collector::Snapshot, quota_forecast, usage::Limit};
 
 const MAC_EDITOR: bool = cfg!(target_os = "macos");
 const WHITE: u32 = 0xfff6f7fa;
@@ -80,43 +79,52 @@ fn session_icon(c: &mut Canvas, rings: &mut Vec<f32>, cy: f32, running: bool) {
     }
 }
 
-fn reading(l: &Limit, now: i64) -> (Option<f32>, [String; 3]) {
+fn reading(l: &Limit, history: &[Limit], now: i64) -> (Option<f32>, [String; 3]) {
     let left = l
         .reset
-        .and_then(|t| u64::try_from(t - now).ok())
+        .and_then(|t| u64::try_from(t.saturating_sub(now)).ok())
         .filter(|t| *t > 0);
     let expired = l.reset.is_some_and(|t| t <= now);
     let stale = l.stale(now);
-    let window = l.minutes.zip(left).map(|(m, t)| FixedWindow {
-        duration: Duration::from_secs(m as u64 * 60),
-        until_reset: Duration::from_secs(t),
-    });
-    let r = quota_pace(l.used, window, stale);
+    let r = quota_forecast(l, history, now);
     let (title, detail) = match r.pace {
         Pace::OnTrack {
             remaining_at_reset_pct,
         } => (
-            "On track",
+            "On track".into(),
             format!("~{remaining_at_reset_pct:.0}% left at reset"),
         ),
-        Pace::Fast { until_exhaustion } => (
-            "Likely to run out",
-            format!("Limit in ~{}", duration(until_exhaustion.as_secs())),
+        Pace::Fast { until_exhaustion } if until_exhaustion.is_zero() => {
+            ("Awaiting new reading".into(), "Estimate elapsed".into())
+        }
+        Pace::Fast { until_exhaustion } => {
+            let seconds = until_exhaustion.as_secs();
+            let eta = if seconds < 3600 {
+                duration(seconds)
+            } else {
+                format!("{}h {}m", seconds / 3600, seconds % 3600 / 60)
+            };
+            (format!("Estimated to end in {eta}"), String::new())
+        }
+        Pace::Close => ("Close to the limit".into(), "Near 100% at reset".into()),
+        Pace::Unused => ("No usage yet".into(), String::new()),
+        Pace::Exhausted => ("Limit reached".into(), String::new()),
+        Pace::Unavailable if expired => (
+            "Waiting for a new reading".into(),
+            "Reset time passed".into(),
         ),
-        Pace::Close => ("Close to the limit", "Near 100% at reset".into()),
-        Pace::Unused => ("No usage yet", "".into()),
-        Pace::Exhausted => ("Limit reached", "".into()),
-        Pace::TooEarly => ("Too early to estimate", "".into()),
-        Pace::Unavailable if expired => ("Waiting for a new reading", "Reset time passed".into()),
         Pace::Unavailable if stale => (
-            "Last known reading",
-            format!("Checked {} ago", duration((now - l.observed).max(0) as u64)),
+            "Last known reading".into(),
+            format!(
+                "Checked {} ago",
+                duration(now.saturating_sub(l.observed).max(0) as u64)
+            ),
         ),
-        Pace::Unavailable => ("Pace unavailable", "".into()),
+        Pace::Unavailable => ("Pace unavailable".into(), String::new()),
     };
     let mut usage = format!("{:.0}% used", l.used);
     if let Some(tick) = r.tick_pct {
-        usage += &format!(" · {:.0}% of time elapsed", 100. - tick)
+        usage += &format!(" · {:.0}% elapsed", 100. - tick)
     }
     let mut note = detail;
     if let Some(t) = left {
@@ -125,7 +133,7 @@ fn reading(l: &Limit, now: i64) -> (Option<f32>, [String; 3]) {
         }
         note += &format!("Reset in {}", duration(t));
     }
-    (r.tick_pct.map(|x| x as f32), [title.into(), usage, note])
+    (r.tick_pct.map(|x| x as f32), [title, usage, note])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -630,11 +638,15 @@ impl Panel {
             let w = if windows.len() == 1 { 350. } else { 165. };
             for (j, l) in windows.iter().take(2).enumerate() {
                 let x = 20. + j as f32 * 185.;
-                let (tick, tip) = reading(l, time);
                 let focused = self.focus == Action::Quota(i, j);
-                if focused {
-                    quota = Some((y + 77., *agent, l, tip))
-                }
+                let tick = if focused {
+                    let samples = data.samples.get(agent).map_or(&[][..], Vec::as_slice);
+                    let (tick, tip) = reading(l, samples, time);
+                    quota = Some((y + 77., *agent, l, samples, tip));
+                    tick
+                } else {
+                    quota_forecast(l, &[], time).tick_pct.map(|t| t as f32)
+                };
                 c.text(
                     &l.label(),
                     x,
@@ -826,15 +838,8 @@ impl Panel {
         }
         self.model_pages = pages;
         self.history(c, today, y);
-        if let Some((top, agent, l, tip)) = quota {
-            crate::quota::popup(
-                c,
-                top,
-                agent,
-                l,
-                data.samples.get(&agent).map_or(&[], Vec::as_slice),
-                tip,
-            );
+        if let Some((top, agent, l, samples, tip)) = quota {
+            crate::quota::popup(c, top, agent, l, samples, tip);
             self.rings.clear();
         }
         if let Some((top, lines)) = tooltip {
@@ -1129,6 +1134,24 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quota_popup_shows_an_early_eta_and_preserves_reset_time() {
+        let w = Limit {
+            minutes: Some(10080),
+            used: 25.,
+            observed: 229 * 60,
+            reset: Some(10080 * 60),
+        };
+        let (_, [title, usage, note]) = reading(&w, &[], w.observed);
+        assert_eq!(title, "Estimated to end in 11h 27m");
+        assert_eq!(usage, "25% used · 2% elapsed");
+        assert_eq!(note, "Reset in 6d 20h");
+        assert_eq!(
+            reading(&w, &[], w.observed + 901).1[0],
+            "Last known reading"
+        );
+    }
+
     #[test]
     fn readable_models_keep_unrecognised_versions_intact() {
         assert_eq!(model("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
