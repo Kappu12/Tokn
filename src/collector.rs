@@ -593,6 +593,7 @@ impl Index {
 enum Update {
     File(PathBuf, io::Result<Entry>),
     Change(Vec<PathBuf>),
+    Rescan,
 }
 type Job = (PathBuf, Agent, Option<Entry>);
 
@@ -636,9 +637,13 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
     let folders = roots.folders();
     let notify_tx = tx.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if let Ok(e) = event
-            && !e.kind.is_access()
-        {
+        let Ok(e) = event else {
+            let _ = notify_tx.send(Update::Rescan);
+            return;
+        };
+        if e.need_rescan() {
+            let _ = notify_tx.send(Update::Rescan);
+        } else if !e.kind.is_access() {
             let paths: Vec<_> = e
                 .paths
                 .into_iter()
@@ -653,6 +658,7 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
     let mut watched = HashSet::new();
     let mut dirty = HashSet::new();
     let mut last_scan = None;
+    let mut rescan = false;
     let mut discovery = Instant::now();
     let mut last_emit = Instant::now();
     let mut changed = false;
@@ -661,6 +667,18 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
         // New agent installations can create their first log directory after startup.
         let new_folder = if watch && discovery.elapsed() > Duration::from_secs(2) {
             discovery = Instant::now();
+            // A watcher can silently coalesce the final write of a turn. Check
+            // recently active logs without walking the entire archive.
+            let cutoff = (Local::now().timestamp() - 900) * 1_000_000_000;
+            for (p, entry) in &index.entries {
+                if entry.stamp.modified >= cutoff
+                    && !packed(p)
+                    && !index.pending.contains(p)
+                    && stamp(p).is_ok_and(|s| s != entry.stamp)
+                {
+                    dirty.insert(p.clone());
+                }
+            }
             folders
                 .iter()
                 .any(|(_, d)| !watched.contains(d) && d.is_dir())
@@ -669,9 +687,17 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
         };
         let scan = new_folder
             || last_scan.is_none_or(|t: Instant| {
-                t.elapsed() > Duration::from_secs(if index.watching { 90 } else { 5 })
+                t.elapsed()
+                    > Duration::from_secs(if rescan {
+                        1
+                    } else if index.watching {
+                        30
+                    } else {
+                        5
+                    })
             });
         if scan {
+            rescan = false;
             let first = last_scan.is_none();
             last_scan = Some(Instant::now());
             if watch && let Some(w) = &mut watcher {
@@ -728,7 +754,11 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
             let now = Local::now().timestamp();
             for (mark, path, agent) in list {
                 let prev = index.entries.get(&path).filter(|e| !e.refresh_quota(now));
-                if prev.is_some_and(|e| e.stamp == mark) || !index.pending.insert(path.clone()) {
+                if prev.is_some_and(|e| e.stamp == mark) {
+                    continue;
+                }
+                if !index.pending.insert(path.clone()) {
+                    dirty.insert(path);
                     continue;
                 }
                 let queue = if packed(&path) { &cold } else { &live };
@@ -749,7 +779,7 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
             Ok(Update::Change(paths)) => {
                 dirty.extend(paths);
             }
-
+            Ok(Update::Rescan) => rescan = true,
             Err(_) => {}
         }
         if !dirty.is_empty() && last_emit.elapsed() >= Duration::from_millis(250) {

@@ -235,6 +235,53 @@ fn concurrent_quota_only_streams_reconcile_echoes_and_refresh_after_cache_restar
 }
 
 #[test]
+fn live_append_updates_quota_and_tokens_without_reopening_the_panel() {
+    use std::{io::Write, sync::mpsc, time::Duration};
+    let root = std::env::temp_dir().join(format!(
+        "tokn-live-{}-{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap()
+    ));
+    let roots = Roots {
+        codex: root.join("codex"),
+        claude: root.join("claude"),
+        data: root.join("data"),
+    };
+    let dir = roots.codex.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("live.jsonl");
+    let now = chrono::Local::now().timestamp();
+    let reading = |at, used, total| {
+        let mut v: Value = serde_json::from_str(&quota(at, weekly(used, now + 3600))).unwrap();
+        v["payload"]["info"] = json!({"total_token_usage":{"total_tokens":total}});
+        v.to_string() + "\n"
+    };
+    fs::write(&path, reading(now - 1, 25, 100)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let monitor = std::thread::spawn(move || {
+        let mut prev = 0;
+        run(roots, true, |s| {
+            if s.pending != 0 || s.totals[0] == prev {
+                return true;
+            }
+            prev = s.totals[0];
+            tx.send((prev, s.limits[0].1[0].used)).is_ok() && prev < 150
+        });
+    });
+    let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(next(), (100, 25.));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(reading(now, 41, 150).as_bytes())
+        .unwrap();
+    assert_eq!(next(), (150, 41.));
+    monitor.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn cache_upgrade_repairs_recent_blank_quota_and_preserves_pruned_totals() {
     let root = std::env::temp_dir().join(format!(
         "tokn-old-cache-{}",
