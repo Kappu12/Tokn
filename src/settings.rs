@@ -30,9 +30,6 @@ impl Period {
                 Self::Total => true,
             }
     }
-    pub fn total(self, data: &Snapshot) -> (u64, String) {
-        self.total_on(data, Local::now().date_naive())
-    }
     pub fn total_on(self, data: &Snapshot, now: NaiveDate) -> (u64, String) {
         let mut tokens = 0u64;
         let mut usd = 0.;

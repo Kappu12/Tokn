@@ -4,7 +4,7 @@ use crate::canvas::{Canvas, point};
 use crate::settings::{Period, Settings};
 use chrono::{Datelike, Days, Local, NaiveDate};
 use preferences::Page;
-use tokn::{Pace, collector::Snapshot, quota_forecast, usage::Limit};
+use tokn::{Pace, collector::Snapshot, quota_forecast, quota_percent, usage::Limit};
 
 const MAC_EDITOR: bool = cfg!(target_os = "macos");
 const WHITE: u32 = 0xfff6f7fa;
@@ -17,16 +17,19 @@ const HEAT: [u32; 6] = [
 ];
 
 pub fn count(n: u64) -> String {
-    for (unit, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
-        if n >= unit {
-            let value = format!("{:.2}", n as f64 / unit as f64);
-            return format!(
-                "{}{suffix}",
-                value.trim_end_matches('0').trim_end_matches('.')
-            );
-        }
-    }
-    n.to_string()
+    // Promote rounded 1000K / 1000M to the next unit. Keep million-token
+    // increments visible when a total reaches a billion.
+    let (unit, suffix, precision) = match n {
+        999_995_000.. => (1e9, "B", 3),
+        999_995.. => (1e6, "M", 2),
+        1_000.. => (1e3, "K", 2),
+        _ => return n.to_string(),
+    };
+    let value = format!("{:.*}", precision, n as f64 / unit);
+    format!(
+        "{}{suffix}",
+        value.trim_end_matches('0').trim_end_matches('.')
+    )
 }
 fn model(s: &str) -> String {
     if s.is_empty() {
@@ -92,18 +95,17 @@ fn reading(l: &Limit, history: &[Limit], now: i64) -> (Option<f32>, [String; 3])
             remaining_at_reset_pct,
         } => (
             "On track".into(),
-            format!("~{remaining_at_reset_pct:.0}% left at reset"),
+            format!(
+                "{} left at reset (est.)",
+                quota_percent(remaining_at_reset_pct)
+            ),
         ),
         Pace::Fast { until_exhaustion } if until_exhaustion.is_zero() => {
             ("Awaiting new reading".into(), "Estimate elapsed".into())
         }
         Pace::Fast { until_exhaustion } => {
             let seconds = until_exhaustion.as_secs();
-            let eta = if seconds < 3600 {
-                duration(seconds)
-            } else {
-                format!("{}h {}m", seconds / 3600, seconds % 3600 / 60)
-            };
+            let eta = duration(seconds);
             (format!("Estimated to end in {eta}"), String::new())
         }
         Pace::Close => ("Close to the limit".into(), "Near 100% at reset".into()),
@@ -122,9 +124,9 @@ fn reading(l: &Limit, history: &[Limit], now: i64) -> (Option<f32>, [String; 3])
         ),
         Pace::Unavailable => ("Pace unavailable".into(), String::new()),
     };
-    let mut usage = format!("{:.0}% used", l.used);
+    let mut usage = format!("{} used", quota_percent(l.used));
     if let Some(tick) = r.tick_pct {
-        usage += &format!(" · {:.0}% elapsed", 100. - tick)
+        usage += &format!(" · {} elapsed", quota_percent(100. - tick))
     }
     let mut note = detail;
     if let Some(t) = left {
@@ -272,19 +274,16 @@ impl Panel {
     fn origin(&self) -> f32 {
         self.height() - 527.
     }
-    fn date(&self) -> NaiveDate {
-        self.selected.unwrap_or_else(|| Local::now().date_naive())
-    }
-    fn models(&self) -> Vec<(&str, u64)> {
+    fn models(&self, today: NaiveDate) -> Vec<(&str, u64)> {
         let mut totals = std::collections::BTreeMap::new();
-        let today = Local::now().date_naive();
         for (day, items) in &self.data.days {
             if self
                 .selected
                 .map_or_else(|| self.config.header.contains(*day, today), |d| *day == d)
             {
                 for (m, n) in items {
-                    *totals.entry(m.as_str()).or_insert(0u64) += n
+                    let total = totals.entry(m.as_str()).or_insert(0u64);
+                    *total = total.saturating_add(*n);
                 }
             }
         }
@@ -459,7 +458,7 @@ impl Panel {
                 };
             }
             Action::Day(d) => {
-                self.selected = (d != today).then_some(d);
+                self.selected = (d != today || self.config.header != Period::Day).then_some(d);
                 self.model_page = 0
             }
             Action::Trend(i) => {
@@ -484,6 +483,7 @@ impl Panel {
                 self.range = p;
                 self.wheel = 0.;
                 self.selected = None;
+                self.model_page = 0;
                 self.history_page = 0;
             }
             Action::HistoryPage(next) => {
@@ -580,7 +580,7 @@ impl Panel {
             String::new()
         };
         c.end(&scope, 370., 62., 158., 12, DIM);
-        let (n, cost) = period.total(data);
+        let (n, cost) = period.total_on(data, today);
         let number = grouped(n);
         c.label(
             if self.ready { &number } else { "…" },
@@ -661,7 +661,7 @@ impl Panel {
                     &if expired {
                         "—".to_string()
                     } else {
-                        format!("{value:.0}%")
+                        quota_percent(100. - l.used)
                     },
                     x + w - 52.,
                     y + 45.,
@@ -750,19 +750,20 @@ impl Panel {
             c.end(&count(s.total), 370., cy, 59., 12, WHITE);
         }
         c.heading("Model share", y + 141.);
-        let day = self.date();
+        let day = self.selected.unwrap_or(today);
         let sum = if self.selected.is_some() {
             data.day(day)
         } else {
             n
         };
-        let models = self.models();
+        let models = self.models(today);
         let pages = models.len().div_ceil(3);
-        let start = if self.model_page < pages {
-            self.model_page * 3
+        let page = if self.model_page < pages {
+            self.model_page
         } else {
             0
         };
+        let start = page * 3;
         let suffix = if pages > 1 {
             format!("   {}/{} ›", start / 3 + 1, pages)
         } else {
@@ -836,6 +837,7 @@ impl Panel {
                 WHITE,
             );
         }
+        self.model_page = page;
         self.model_pages = pages;
         self.history(c, today, y);
         if let Some((top, agent, l, samples, tip)) = quota {
@@ -1002,7 +1004,7 @@ impl Panel {
                 12,
                 DIM,
             );
-            (44 - (today - self.date()).num_days())
+            (44 - (today - chosen).num_days())
                 .try_into()
                 .ok()
                 .filter(|i: &usize| *i <= 44)
@@ -1134,6 +1136,53 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_counts_promote_rounded_totals_and_keep_large_updates_visible() {
+        assert_eq!(count(999), "999");
+        assert_eq!(count(999_994), "999.99K");
+        assert_eq!(count(999_995), "1M");
+        assert_eq!(count(999_995_000), "1B");
+        assert_eq!(count(1_001_000_000), "1.001B");
+    }
+
+    #[test]
+    fn today_in_a_longer_period_filters_the_model_list_and_history() {
+        let today = Local::now().date_naive();
+        let yesterday = today - Days::new(1);
+        let mut p = Panel::default();
+        p.config.header = Period::Total;
+        p.data.days.insert(yesterday, [("A".into(), 80)].into());
+        p.data.days.insert(today, [("B".into(), 20)].into());
+        assert_eq!(p.models(today), [("A", 80), ("B", 20)]);
+        p.select(Action::Trend(44));
+        assert_eq!(p.selected, Some(today));
+        assert_eq!(p.models(today), [("B", 20)]);
+        assert_eq!(p.config.header.total_on(&p.data, today).0, 100);
+        p.select(Action::Today);
+        assert_eq!(p.models(today), [("A", 80), ("B", 20)]);
+    }
+
+    #[test]
+    fn fractional_usage_and_elapsed_time_never_claim_a_full_window() {
+        let w = Limit {
+            minutes: Some(300),
+            used: 0.1,
+            observed: 1,
+            reset: Some(18_000),
+        };
+        assert_eq!(reading(&w, &[], 1).1[1], "<1% used · <1% elapsed");
+        let almost_full = Limit { used: 99.9, ..w };
+        assert_eq!(
+            reading(&almost_full, &[], 1).1[1],
+            ">99% used · <1% elapsed"
+        );
+        assert_eq!(
+            reading(&almost_full, &[], 18_000).1[0],
+            "Waiting for a new reading"
+        );
+    }
+
     #[test]
     fn quota_popup_shows_an_early_eta_and_preserves_reset_time() {
         let w = Limit {
