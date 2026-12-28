@@ -12,7 +12,10 @@ use objc2::{
     runtime::{AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSCalendarDayChangedNotification, NSPoint, NSRect, NSSize, NSString,
+    NSSystemClockDidChangeNotification, NSSystemTimeZoneDidChangeNotification,
+};
 use std::{cell::RefCell, ptr::null_mut, sync::Mutex, time::Instant};
 use tokn::collector::{Roots, Snapshot};
 
@@ -21,6 +24,7 @@ unsafe extern "C" {}
 struct App {
     panel: Panel,
     status: Id,
+    drawn_lines: Option<[String; 2]>,
     window: Id,
     view: Id,
     clock: Instant,
@@ -67,18 +71,39 @@ unsafe fn hide() {
     }
 }
 unsafe fn apply() {
-    let (win, status, config, values) = with(|a| {
-        (
-            a.window,
-            a.status,
-            a.panel.config,
-            a.panel.config.bar(&a.panel.data),
-        )
+    let (win, status, config) = with(|a| {
+        // A logo, visibility or metric change can leave both strings identical.
+        a.drawn_lines = None;
+        (a.window, a.status, a.panel.config)
     });
     let blur: Id = msg_send![win, contentView];
     let _: () = msg_send![blur,setState:if config.opacity==100 {2isize}else{1isize}];
     let _: () = msg_send![status,setVisible:config.icon_visible()];
+    refresh_status();
+}
+fn status_change(panel: &Panel, drawn: Option<&[String; 2]>) -> Option<[String; 2]> {
+    if !panel.config.icon_visible() {
+        return None;
+    }
+    // Until the first snapshot, show the mark instead of reporting zero tokens.
+    let values = if panel.ready {
+        panel.config.bar(&panel.data)
+    } else {
+        Default::default()
+    };
+    (drawn != Some(&values)).then_some(values)
+}
+unsafe fn refresh_status() {
+    let Some((status, config, values)) = with(|a| {
+        let values = status_change(&a.panel, a.drawn_lines.as_ref())?;
+        Some((a.status, a.panel.config, values))
+    }) else {
+        return;
+    };
     let button: Id = msg_send![status, button];
+    if button.is_null() {
+        return;
+    }
     let rows: Vec<_> = values.iter().filter(|v| !v.is_empty()).collect();
     let logo = config.logo || rows.is_empty();
     let size = if rows.len() == 2 { 9 } else { 13 };
@@ -119,23 +144,40 @@ unsafe fn apply() {
     let _: () = msg_send![image, unlockFocus];
     let _: () = msg_send![image,setTemplate:true];
     let _: () = msg_send![button,setImage:image];
+    let _: () = msg_send![button,setToolTip:&*NSString::from_str(&config.tooltip(&values))];
     let _: () = msg_send![status,setLength:width as f64+10.];
     let _: () = msg_send![image, release];
+    with(|a| a.drawn_lines = Some(values));
 }
 unsafe fn layout(anchor: bool) {
     let (win, view, status, h) = with(|a| (a.window, a.view, a.status, a.panel.height()));
     let btn: Id = msg_send![status, button];
-    let bar_window: Id = msg_send![btn, window];
-    let mut screen: Id = if bar_window.is_null() {
+    let bar_window: Id = if btn.is_null() {
         null_mut()
     } else {
+        msg_send![btn, window]
+    };
+    // Keep a dragged floating panel on its own screen when quota rows change.
+    let mut screen: Id = if !anchor {
+        msg_send![win, screen]
+    } else if !bar_window.is_null() {
         msg_send![bar_window, screen]
+    } else {
+        null_mut()
     };
     if screen.is_null() {
         screen = msg_send![class!(NSScreen), mainScreen];
+        if screen.is_null() {
+            return;
+        }
     }
     let area: NSRect = msg_send![screen, visibleFrame];
-    let scale = ((area.size.height - 16.) / h as f64).min(1.);
+    let scale = ((area.size.height - 16.) / h as f64)
+        .min((area.size.width - 12.) / 390.)
+        .min(1.);
+    if scale <= 0. {
+        return;
+    }
     let (width, height) = (390. * scale, h as f64 * scale);
     let prev: NSRect = msg_send![win, frame];
     let right = area.origin.x + area.size.width;
@@ -158,6 +200,7 @@ unsafe fn layout(anchor: bool) {
     let _: () = msg_send![view,setBounds:rect(0.,0.,390.,h)];
 }
 unsafe fn show() {
+    refresh_status();
     layout(true);
     let win = with(|a| a.window);
     let _: () = msg_send![application(),activateIgnoringOtherApps:true];
@@ -249,21 +292,28 @@ unsafe extern "C-unwind" fn restart(_: &AnyObject, _: Sel, _: Id) {
     let _: () = msg_send![application(),terminate:null_mut::<AnyObject>()];
 }
 unsafe extern "C-unwind" fn updated(_: &AnyObject, _: Sel, _: Id) {
-    if let Some(snapshot) = INBOX.lock().unwrap().take() {
-        let resize = with(|a| {
+    // Time alone changes reset labels, stale readings, active sessions and
+    // daily totals. Never wait for another log append to refresh these.
+    let snapshot = INBOX.lock().unwrap().take();
+    let resize = snapshot.is_some_and(|snapshot| {
+        with(|a| {
             let old = a.panel.height();
             a.panel.data = snapshot;
             a.panel.ready = true;
             old != a.panel.height()
-        });
-        apply();
-        if visible() {
-            if resize {
-                layout(false)
-            }
-            repaint()
+        })
+    });
+    refresh_status();
+    if visible() {
+        if resize {
+            layout(false)
         }
+        repaint()
     }
+}
+unsafe extern "C-unwind" fn clock_changed(view: &AnyObject, _: Sel, _: Id) {
+    // Foundation can post clock notifications off the application thread.
+    let _: () = msg_send![view,performSelectorOnMainThread:sel!(toknUpdate:),withObject:null_mut::<AnyObject>(),waitUntilDone:false];
 }
 unsafe extern "C-unwind" fn tick(_: &AnyObject, _: Sel, _: Id) {
     if visible() {
@@ -433,6 +483,10 @@ pub fn run(roots: Roots) {
             updated as unsafe extern "C-unwind" fn(_, _, Id),
         );
         cls.add_method(
+            sel!(toknClockChanged:),
+            clock_changed as unsafe extern "C-unwind" fn(_, _, Id),
+        );
+        cls.add_method(
             sel!(toknTick:),
             tick as unsafe extern "C-unwind" fn(_, _, Id),
         );
@@ -505,6 +559,7 @@ pub fn run(roots: Roots) {
                 ..Default::default()
             },
             status,
+            drawn_lines: None,
             view,
             window,
             clock: Instant::now(),
@@ -517,6 +572,17 @@ pub fn run(roots: Roots) {
         }));
         let center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
         let _: () = msg_send![center,addObserver:view,selector:sel!(toknResign:),name:&*NSString::from_str("NSApplicationDidResignActiveNotification"),object:app];
+        for name in [
+            NSCalendarDayChangedNotification,
+            NSSystemClockDidChangeNotification,
+            NSSystemTimeZoneDidChangeNotification,
+        ] {
+            let _: () = msg_send![center,addObserver:view,selector:sel!(toknClockChanged:),name:name,object:null_mut::<AnyObject>()];
+        }
+        let events: Id = msg_send![workspace, notificationCenter];
+        let _: () = msg_send![events,addObserver:view,selector:sel!(toknClockChanged:),name:&*NSString::from_str("NSWorkspaceDidWakeNotification"),object:null_mut::<AnyObject>()];
+        // Separate from the animation timer, which stops with the panel hidden.
+        let _: Id = msg_send![class!(NSTimer),scheduledTimerWithTimeInterval:15f64,target:view,selector:sel!(toknUpdate:),userInfo:null_mut::<AnyObject>(),repeats:true];
 
         apply();
         if config.floating || std::env::args_os().any(|a| a == "--show") {
@@ -545,4 +611,36 @@ pub fn run(roots: Roots) {
         });
         let _: () = msg_send![app, run];
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokn::usage::{Agent, Limit};
+
+    #[test]
+    fn menu_bar_avoids_premature_zero_and_clears_an_expired_line() {
+        let mut panel = Panel::default();
+        let blank = status_change(&panel, None).unwrap();
+        assert_eq!(blank, ["", ""]);
+        panel.ready = true;
+        let now = chrono::Local::now().timestamp();
+        panel.data.limits.push((
+            Agent::Codex,
+            vec![Limit {
+                used: 23.,
+                minutes: Some(300),
+                reset: Some(now + 600),
+                observed: now - 60,
+            }],
+        ));
+        let live = status_change(&panel, Some(&blank)).unwrap();
+        assert_eq!(live, ["77%", "0"]);
+        assert!(status_change(&panel, Some(&live)).is_none());
+        panel.data.limits[0].1[0].reset = Some(now - 1);
+        assert_eq!(status_change(&panel, Some(&live)).unwrap(), ["", "0"]);
+        panel.config.floating = true;
+        panel.config.hide_icon = true;
+        assert!(status_change(&panel, None).is_none());
+    }
 }

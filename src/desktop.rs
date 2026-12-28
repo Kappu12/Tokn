@@ -251,12 +251,12 @@ unsafe fn hide(hwnd: HWND) {
         a.panel.reset_navigation();
     });
     KillTimer(hwnd, ANIMATE);
-    KillTimer(hwnd, CLOCK);
     KillTimer(hwnd, TRANSITION);
     KillTimer(hwnd, DEACTIVATE);
     fade(hwnd);
 }
 unsafe fn reveal(hwnd: HWND, activate: bool) {
+    tray::tooltip();
     let opening = with(|a| !std::mem::replace(&mut a.open, true));
     if opening {
         // The first visible frame must contain the new page, even when animations
@@ -272,7 +272,6 @@ unsafe fn reveal(hwnd: HWND, activate: bool) {
     if activate {
         SetForegroundWindow(hwnd);
     }
-    SetTimer(hwnd, CLOCK, 15000, None);
 }
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
@@ -553,7 +552,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 refresh(hwnd)
             }
         }
-        UPDATED => update(hwnd),
+        UPDATED | WM_TIMECHANGE => update(hwnd),
+        WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC as usize => {
+            update(hwnd);
+            return 1;
+        }
         WM_TIMER if wp == DEACTIVATE => {
             if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON as i32) >= 0
             {
@@ -817,6 +820,9 @@ pub fn run(roots: Roots) {
         }));
         motion();
         tray::appearance();
+        // The tooltip also needs to age readings, retire reset windows and
+        // roll daily totals over while the dashboard is closed.
+        SetTimer(hwnd, CLOCK, 15000, None);
         let has_tray = with(|a| a.in_tray);
         if !has_tray
             || with(|a| a.panel.config.floating)
@@ -833,7 +839,9 @@ pub fn run(roots: Roots) {
                 if let Ok(mut slot) = inbox.lock() {
                     *slot = Some(snapshot);
                 }
-                PostMessageW(target as HWND, UPDATED, 0, 0) != 0
+                // A full message queue is transient. CLOCK can drain the inbox
+                // even if this post failed, so only stop for a closed window.
+                PostMessageW(target as HWND, UPDATED, 0, 0) != 0 || IsWindow(target as HWND) != 0
             })
         });
         let mut msg = MSG::default();

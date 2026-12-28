@@ -48,12 +48,19 @@ pub(super) unsafe fn appearance() {
         if Shell_NotifyIconW(NIM_DELETE, &tray) != 0 {
             with(|a| a.in_tray = false);
         }
-    } else if Shell_NotifyIconW(NIM_ADD, &tray) != 0 {
+    } else if Shell_NotifyIconW(NIM_ADD, &tray) != 0 || Shell_NotifyIconW(NIM_MODIFY, &tray) != 0 {
         let v4 = Shell_NotifyIconW(NIM_SETVERSION, &tray) != 0;
         with(|a| {
             a.in_tray = true;
             a.tray_v4 = v4;
         });
+    }
+}
+unsafe fn modify(tray: &NOTIFYICONDATAW) {
+    if Shell_NotifyIconW(NIM_MODIFY, tray) == 0 {
+        // Explorer can restart or reject a notification. Retry registration
+        // on the next refresh even if the cached text hasn't changed.
+        with(|a| a.in_tray = false);
     }
 }
 pub(super) unsafe fn refresh_icon() {
@@ -71,7 +78,7 @@ pub(super) unsafe fn refresh_icon() {
         (old, a.in_tray.then_some(a.notify))
     });
     if let Some(tray) = tray {
-        Shell_NotifyIconW(NIM_MODIFY, &tray);
+        modify(&tray);
     }
     if !old.is_null() {
         DestroyIcon(old);
@@ -109,18 +116,11 @@ fn tip_text(text: &str) -> [u16; 128] {
 }
 pub(super) unsafe fn tooltip() {
     let tray = with(|app| {
-        let labels = app.panel.config.bar(&app.panel.data);
-        let mut lines = vec!["Tokn".to_owned()];
-        for (i, s) in labels.iter().enumerate() {
-            if !s.is_empty() {
-                lines.push(format!(
-                    "{} · {}",
-                    crate::settings::Settings::CHOICES[app.panel.config.lines[i]],
-                    s
-                ));
-            }
+        if !app.panel.ready {
+            return None;
         }
-        let tip = tip_text(&lines.join("\n"));
+        let labels = app.panel.config.bar(&app.panel.data);
+        let tip = tip_text(&app.panel.config.tooltip(&labels));
         if app.notify.szTip == tip {
             return None;
         }
@@ -128,7 +128,9 @@ pub(super) unsafe fn tooltip() {
         app.in_tray.then_some(app.notify)
     });
     if let Some(tray) = tray {
-        Shell_NotifyIconW(NIM_MODIFY, &tray);
+        modify(&tray);
+    } else {
+        appearance();
     }
 }
 
