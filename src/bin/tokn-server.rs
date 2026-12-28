@@ -6,6 +6,11 @@ use tokn::sync::{MAX, Reply, Request, Result, authorization, identity, private_w
 fn valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
+fn valid_snapshot(data: &str) -> bool {
+    (56..=MAX).contains(&data.len())
+        && data.len().is_multiple_of(2)
+        && data.bytes().all(|b| b.is_ascii_hexdigit())
+}
 fn main() -> Result<()> {
     let dir = env::var_os("TOKN_SERVER_DATA")
         .map(PathBuf::from)
@@ -32,7 +37,13 @@ fn main() -> Result<()> {
             && let Some(id) = path.file_stem().and_then(|v| v.to_str())
             && valid(id)
         {
-            store.insert(id.to_owned(), fs::read_to_string(path)?);
+            if let Ok(data) = String::from_utf8(fs::read(&path)?)
+                && valid_snapshot(&data)
+            {
+                store.insert(id.to_owned(), data);
+            } else {
+                eprintln!("Skipping a malformed snapshot");
+            }
         }
     }
     println!("Tokn listening on {bind}");
@@ -89,7 +100,7 @@ fn main() -> Result<()> {
                 let _ = req.respond(Response::empty(409));
                 continue;
             }
-            if data.len() < 56 || !data.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !valid_snapshot(&data) {
                 let _ = req.respond(Response::empty(400));
                 continue;
             }

@@ -7,8 +7,8 @@ use std::{
 };
 use tokn::{
     collector::{Roots, Row, Snapshot},
-    sync::{Link, sync_once},
-    usage::Agent,
+    sync::{Link, Request, authorization, sync_once},
+    usage::{Agent, Limit},
 };
 struct Server(Child);
 impl Drop for Server {
@@ -46,6 +46,15 @@ fn sample(n: u64) -> Snapshot {
         .entry(chrono::Local::now().date_naive())
         .or_default()
         .insert("test-model".into(), n);
+    s.limits.push((
+        Agent::Claude,
+        vec![Limit {
+            used: n as f64,
+            observed: 1770000000,
+            reset: None,
+            minutes: Some(300),
+        }],
+    ));
     s.rows.push(Row {
         activity: vec![],
         agent: Agent::Claude,
@@ -84,6 +93,20 @@ fn two_devices_replace_totals_without_uploading_sessions() {
     assert_eq!(both.devices, 2);
     assert_eq!(both.day(date), 29);
     assert_eq!(both.rows.len(), 1);
+    assert_eq!(both.limits.len(), 1);
+    assert_eq!(both.limits[0].1[0].used, 17.);
+    assert!(sync_once(&b, &link, both).is_err());
+    // A malformed snapshot must never displace a valid one and leave all
+    // other devices unable to read the relay.
+    let malformed = Request {
+        device: fs::read_to_string(b.data.join("device.id")).unwrap(),
+        snapshot: Some("a".repeat(57)),
+        known: Default::default(),
+    };
+    let response = ureq::post(format!("http://{addr}/v1/usage"))
+        .header("Authorization", authorization(&link.secret))
+        .send(serde_json::to_vec(&malformed).unwrap().as_slice());
+    assert!(matches!(response, Err(ureq::Error::StatusCode(400))));
     assert_eq!(sync_once(&a, &link, sample(12)).unwrap().day(date), 29);
     let bad = Link {
         secret: "01".repeat(32),
