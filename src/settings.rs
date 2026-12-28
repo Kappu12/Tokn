@@ -1,7 +1,10 @@
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use tokn::collector::{Roots, Snapshot};
+use tokn::{
+    collector::{Roots, Snapshot},
+    usage::Agent,
+};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Period {
@@ -28,13 +31,15 @@ impl Period {
             }
     }
     pub fn total(self, data: &Snapshot) -> (u64, String) {
-        let now = Local::now().date_naive();
-        let mut tokens = 0;
+        self.total_on(data, Local::now().date_naive())
+    }
+    pub fn total_on(self, data: &Snapshot, now: NaiveDate) -> (u64, String) {
+        let mut tokens = 0u64;
         let mut usd = 0.;
         let mut priced = false;
         for (day, models) in &data.days {
             if self.contains(*day, now) {
-                tokens += models.values().sum::<u64>();
+                tokens = models.values().copied().fold(tokens, u64::saturating_add);
                 if let Some(cost) = data.costs.get(day) {
                     usd += cost.usd;
                     priced |= cost.covered > 0;
@@ -91,42 +96,66 @@ impl Settings {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        s.lines = s.lines.map(|n| n.min(9));
+        s.lines = s.lines.map(|n| if n < Self::CHOICES.len() { n } else { 0 });
         s.opacity = s.opacity.clamp(72, 100);
         s
     }
     pub fn save(self) {
         let path = Roots::default().data;
-        if fs::create_dir_all(&path).is_ok()
-            && let Ok(v) = serde_json::to_vec_pretty(&self)
-        {
-            let _ = fs::write(path.join("settings.json"), v);
+        if let Ok(v) = serde_json::to_vec_pretty(&self) {
+            let _ = tokn::sync::private_write(&path.join("settings.json"), &v);
         }
     }
     pub fn bar(self, data: &Snapshot) -> [String; 2] {
         self.bar_at(data, Local::now().timestamp())
     }
+    pub fn tooltip(self, labels: &[String; 2]) -> String {
+        let mut text = String::from("Tokn");
+        for (choice, label) in self.lines.into_iter().zip(labels) {
+            if !label.is_empty()
+                && let Some(name) = Self::CHOICES.get(choice)
+            {
+                text.push_str(&format!("\n{name} · {label}"));
+            }
+        }
+        text
+    }
     fn bar_at(self, data: &Snapshot, now: i64) -> [String; 2] {
+        let today = Local.timestamp_opt(now, 0).single().unwrap().date_naive();
         self.lines.map(|choice| match choice {
-            2..=4 => crate::panel::count(Period::ALL[choice - 2].total(data).0),
-            5..=7 => Period::ALL[choice - 5].total(data).1,
+            2..=4 => crate::panel::count(Period::ALL[choice - 2].total_on(data, today).0),
+            5..=7 => Period::ALL[choice - 5].total_on(data, today).1,
             1 | 8 | 9 => data
                 .limits
                 .iter()
                 .filter(|(agent, _)| {
-                    choice == 1 || agent.name() == if choice == 8 { "Codex" } else { "Claude" }
+                    matches!(
+                        (choice, agent),
+                        (1, _) | (8, Agent::Codex) | (9, Agent::Claude)
+                    )
                 })
                 .flat_map(|(_, ls)| ls)
-                .filter(|l| l.reset.is_none_or(|t| t > now))
-                .max_by(|a, b| a.used.total_cmp(&b.used).then(a.observed.cmp(&b.observed)))
+                .filter(|l| {
+                    l.observed <= now
+                        && l.reset.is_none_or(|t| t > now)
+                        && (0.0..=100.0).contains(&l.used)
+                })
+                // A stale agent must not pin the combined line while the other
+                // one is still reporting fresh usage.
+                .max_by(|a, b| {
+                    b.stale(now)
+                        .cmp(&a.stale(now))
+                        .then(a.used.total_cmp(&b.used))
+                        .then(a.observed.cmp(&b.observed))
+                })
                 .map(|w| {
-                    let left = 100. - w.used;
+                    let left = tokn::quota_percent(100. - w.used);
                     if !w.stale(now) {
-                        format!("{left:.0}%")
+                        left
                     } else if cfg!(target_os = "macos") {
-                        format!("◷ {left:.0}%")
+                        format!("◷ {left}")
                     } else {
-                        format!("{left:.0}% (last known)")
+                        format!("{left} (last known)")
                     }
                 })
                 .unwrap_or_default(),
@@ -141,7 +170,78 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokn::usage::{Agent, Limit};
+    use tokn::usage::Limit;
+
+    #[test]
+    fn tray_prefers_fresh_constraints_and_keeps_agent_choices_separate() {
+        let mut data = Snapshot::default();
+        let limit = |used, observed| Limit {
+            used,
+            observed,
+            reset: Some(3000),
+            minutes: Some(300),
+        };
+        data.limits.push((Agent::Claude, vec![limit(100., 1)]));
+        data.limits
+            .push((Agent::Codex, vec![limit(12., 999), limit(51., 998)]));
+        let settings = Settings {
+            lines: [1, 9],
+            ..Settings::default()
+        };
+        let labels = settings.bar_at(&data, 1000);
+        assert_eq!(labels[0], "49%");
+        assert!(labels[1].contains("0%") && labels[1] != "0%");
+        data.limits[0].1[0] = limit(72., 1000);
+        let settings = Settings {
+            lines: [1, 8],
+            ..settings
+        };
+        assert_eq!(settings.bar_at(&data, 1000), ["28%", "49%"]);
+    }
+
+    #[test]
+    fn tray_reserves_endpoints_for_actual_limits() {
+        let mut data = Snapshot::default();
+        let settings = Settings {
+            lines: [8, 0],
+            ..Settings::default()
+        };
+        data.limits.push((
+            Agent::Codex,
+            vec![Limit {
+                used: 0.1,
+                observed: 1000,
+                reset: None,
+                minutes: Some(300),
+            }],
+        ));
+        let labels = settings.bar_at(&data, 1000);
+        assert_eq!(labels, [">99%", ""]);
+        assert_eq!(settings.tooltip(&labels), "Tokn\nCodex quota left · >99%");
+        assert_eq!(settings.bar_at(&data, 999)[0], "");
+        data.limits[0].1[0].used = 99.9;
+        assert_eq!(settings.bar_at(&data, 1000)[0], "<1%");
+        data.limits[0].1[0].used = 100.;
+        assert_eq!(settings.bar_at(&data, 1000)[0], "0%");
+        data.limits[0].1[0].used = f64::NAN;
+        assert_eq!(settings.bar_at(&data, 1000)[0], "");
+    }
+
+    #[test]
+    fn tray_rolls_today_and_month_over_on_the_same_snapshot() {
+        let mut data = Snapshot::default();
+        let settings = Settings {
+            lines: [2, 3],
+            ..Settings::default()
+        };
+        let t = Local.with_ymd_and_hms(2026, 6, 30, 12, 0, 0).unwrap();
+        data.days
+            .entry(t.date_naive())
+            .or_default()
+            .insert("test".into(), 210);
+        assert_eq!(settings.bar_at(&data, t.timestamp()), ["210", "210"]);
+        assert_eq!(settings.bar_at(&data, t.timestamp() + 86400), ["0", "0"]);
+    }
 
     #[test]
     fn tray_distinguishes_stale_expired_and_refreshed_readings() {
