@@ -28,7 +28,7 @@
 
 Tokn reads local session logs. You don't need a server or an API key.
 
-**Windows x64** — [Download Tokn](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-windows-x86_64.exe) and run it from a folder you can write to. Click the Tokn icon near the clock to open the dashboard. It may be under **^**.
+**Windows** — Download the [x64 EXE](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-windows-x86_64.exe) or [ARM64 EXE](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-windows-aarch64.exe) and run it from a folder you can write to. Click the Tokn icon near the clock to open the dashboard. It may be under **^**.
 
 **macOS** — Download the [Apple Silicon ZIP](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-macos-aarch64.zip) or [Intel ZIP](https://github.com/Kappu12/Tokn/releases/latest/download/tokn-macos-x86_64.zip). Unzip it, move **Tokn.app** to Applications, and open it. The app is ad-hoc signed and has not been notarized by Apple.
 
@@ -88,7 +88,11 @@ The forecast starts with your average since reset and gives more weight to recen
   <img src="design/quota.png" width="364" alt="Weekly quota example with 44% remaining, a reset forecast and 14 days of observed usage">
 </p>
 
-Tokn displays the windows each agent reports. Codex readings refresh when local logs report new usage. A reset can take until your next message to appear. After 15 minutes without a fresh reading, the tray marks the value as last known and the Mac menu bar shows a clock. Gaps in readings can leave days incomplete. If a reading is stale or there's too little data, Tokn withholds the forecast.
+**Quota left** shows the smallest remaining allowance among fresh windows. Hover over the menu bar or tray icon to see the metric names. Choose **Codex quota left** or **Claude quota left** in Settings to track one provider. A fractional reading near empty or full appears as **&lt;1%** or **&gt;99%**.
+
+Tokn reads the windows each agent reports. If concurrent Codex sessions disagree, Tokn briefly filters out lower readings from the same window. A conflicting zero can be ignored for up to 15 minutes or until the earlier reset, whichever comes first. Tokn keeps the original observation time.
+
+After 15 minutes without a fresh reading, the tray marks the value as last known and the Mac menu bar shows a clock. Expired readings disappear from the tray. A new allowance can take until your next message to appear. Gaps in readings can leave days incomplete. Tokn withholds forecasts when readings are stale or there's too little data.
 
 </details>
 
@@ -193,7 +197,17 @@ Match the version in [Cargo.toml](Cargo.toml) to a stable tag such as `v1.2.3`. 
 | Windows | `tokn-windows-x86_64.exe` | `tokn-windows-aarch64.exe` |
 | macOS | `tokn-macos-x86_64.zip` | `tokn-macos-aarch64.zip` |
 
-The [macOS build script](scripts/build-macos.sh) writes the host architecture's archive to `dist/`. Tokn checks the [GitHub asset](https://docs.github.com/en/rest/releases/assets) size and SHA-256 digest before installation. The checksum relies on GitHub and the publishing account. On macOS, Tokn also verifies the bundle signature.
+To build all four downloads on a Mac, put the LLVM-MinGW `bin` folder on your `PATH` and install the Rust targets. The scripts write the release files to `dist/`.
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-gnullvm x86_64-pc-windows-gnullvm
+for arch in aarch64 x86_64; do
+    sh scripts/build-macos.sh "$arch"
+    sh scripts/build-windows.sh "$arch"
+done
+```
+
+Tokn checks the [GitHub asset](https://docs.github.com/en/rest/releases/assets) size and SHA-256 digest before installation. The checksum relies on GitHub and the publishing account. On macOS, Tokn also verifies the bundle signature.
 
 The updater skips prereleases, older versions and releases without a compatible binary and checksum.
 
