@@ -286,7 +286,16 @@ fn cache_upgrade_repairs_recent_blank_quota_and_preserves_pruned_totals() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(not(target_os = "macos"))]
+fn compressed(bytes: &[u8]) -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        compress_to_vec(bytes, CompressionLevel::Fastest)
+    }
+    #[cfg(not(target_os = "macos"))]
+    zstd::encode_all(bytes, 1).unwrap()
+}
+
 #[test]
 fn compressed_and_active_copies_do_not_double_count() {
     let root = std::env::temp_dir().join(format!(
@@ -303,8 +312,8 @@ fn compressed_and_active_copies_do_not_double_count() {
     fs::create_dir_all(&dir).unwrap();
     let meta = event("session_meta", json!({"id":"same"}));
     let data = meta.clone() + &legacy(120);
-    let mut packed = zstd::encode_all(meta.as_bytes(), 1).unwrap();
-    packed.extend(zstd::encode_all(legacy(120).as_bytes(), 1).unwrap());
+    let mut packed = compressed(meta.as_bytes());
+    packed.extend(compressed(legacy(120).as_bytes()));
     fs::write(dir.join("test.jsonl.zst"), packed).unwrap();
     fs::write(dir.join("test.jsonl"), &data).unwrap();
     for n in [120, 240] {
