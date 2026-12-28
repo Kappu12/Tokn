@@ -5,6 +5,22 @@
 use crate::usage::Limit;
 use std::time::Duration;
 
+/// Display a provider percentage without rounding partial usage to a full or
+/// empty allowance. Use the same boundaries in the tray, panel and popup.
+pub fn quota_percent(value: f64) -> String {
+    if !(0.0..=100.0).contains(&value) {
+        "—".into()
+    } else if value == 0.0 {
+        "0%".into()
+    } else if value < 1.0 {
+        "<1%".into()
+    } else if value > 99.0 && value < 100.0 {
+        ">99%".into()
+    } else {
+        format!("{value:.0}%")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pace {
     Unavailable,
@@ -156,6 +172,24 @@ fn recent_rate(current: &Limit, history: &[Limit], window: FixedWindow) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_quota_boundaries_show_empty_or_full() {
+        for (value, label) in [
+            (0., "0%"),
+            (0.01, "<1%"),
+            (1., "1%"),
+            (51.7, "52%"),
+            (99., "99%"),
+            (99.99, ">99%"),
+            (100., "100%"),
+            (f64::NAN, "—"),
+            (101., "—"),
+        ] {
+            assert_eq!(quota_percent(value), label);
+        }
+    }
+
     fn window(minutes: u64) -> Option<FixedWindow> {
         Some(FixedWindow {
             duration: Duration::from_secs(300 * 60),
