@@ -19,6 +19,7 @@ use tokn::collector::Roots;
 const REPO: &str = "Kappu12/Tokn";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BYTES: u64 = 96 * 1024 * 1024;
+const DAY: u64 = 86400;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
@@ -243,11 +244,14 @@ fn install_from(p: &Package, reader: impl Read) -> Result<()> {
         verify(p, reader, &mut file)?;
     }
     let result = replace(&target, &path, stage.path());
-    if result.is_err() && (!target.exists() || stage.path().join("previous.app").exists()) {
+    if result.is_err() && needs_recovery(&target, stage.path()) {
         // If a file lock even prevented rollback, preserve the original.
         let _ = stage.keep();
     }
     result
+}
+fn needs_recovery(target: &Path, stage: &Path) -> bool {
+    !target.exists() || stage.join("previous.app").exists() || stage.join("previous.exe").exists()
 }
 #[cfg(windows)]
 fn replace(target: &Path, download: &Path, stage: &Path) -> Result<()> {
@@ -260,20 +264,25 @@ fn replace(target: &Path, download: &Path, stage: &Path) -> Result<()> {
         return Err("Invalid application");
     }
     let backup = stage.join("previous.exe");
-    fs::copy(target, &backup).map_err(|_| "Cannot back up app")?;
+    if fs::copy(target, &backup).is_err() {
+        let _ = fs::remove_file(&backup);
+        return Err("Cannot back up app");
+    }
     if self_replace::self_replace(download).is_err() {
         if !target.exists() {
-            let _ = fs::rename(backup, target);
+            fs::rename(backup, target).map_err(|_| "Could not restore app")?;
+        } else {
+            let _ = fs::remove_file(backup);
         }
         return Err("Update failed");
     }
     if Command::new(target)
-        .arg("--after-update")
+        .args(["--after-update", "--show"])
         .creation_flags(0x08000000)
         .spawn()
         .is_err()
     {
-        let _ = fs::rename(&backup, target);
+        fs::rename(&backup, target).map_err(|_| "Could not restore app")?;
         return Err("Could not start update");
     }
     Ok(())
@@ -352,6 +361,19 @@ fn relaunch(target: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn last_success(stamp: &Path) -> u64 {
+    // Other versions can share this data folder. Their "up to date" result
+    // says nothing about whether this executable needs an update.
+    if fs::read(stamp).ok().as_deref() != Some(VERSION.as_bytes()) {
+        return DAY;
+    }
+    fs::metadata(stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .map_or(DAY, |d| d.as_secs())
+}
+
 pub fn start(wake: impl Fn(bool) + Send + 'static) {
     let (tx, rx) = mpsc::channel();
     if JOBS.set(tx).is_err() {
@@ -359,16 +381,9 @@ pub fn start(wake: impl Fn(bool) + Send + 'static) {
     }
     thread::spawn(move || {
         let stamp = Roots::default().data.join("update-check");
-        let last_success = || {
-            fs::metadata(&stamp)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .map_or(86400, |d| d.as_secs())
-        };
         // A successful check is already persisted for the daily schedule.
         // Show that result after a restart without overriding a new request.
-        if last_success() < 86400 {
+        if last_success(&stamp) < DAY {
             let mut status = STATUS.lock().unwrap();
             if matches!(*status, State::Idle) {
                 *status = State::Current;
@@ -379,9 +394,11 @@ pub fn start(wake: impl Fn(bool) + Send + 'static) {
         let mut last_attempt = None;
         loop {
             let job = if Settings::load().check_daily {
-                let age = last_success();
-                let age = last_attempt.map_or(age, |at: std::time::Instant| at.elapsed().as_secs());
-                let wait = Duration::from_secs(86400u64.saturating_sub(age).max(5));
+                let age = last_attempt.map_or_else(
+                    || last_success(&stamp),
+                    |at: std::time::Instant| at.elapsed().as_secs(),
+                );
+                let wait = Duration::from_secs(DAY.saturating_sub(age).max(5));
                 match rx.recv_timeout(wait) {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -409,7 +426,7 @@ pub fn start(wake: impl Fn(bool) + Send + 'static) {
                     let result = check();
                     last_attempt = Some(std::time::Instant::now());
                     if matches!(result, Ok(State::Current)) {
-                        let _ = tokn::sync::private_write(&stamp, b"");
+                        let _ = tokn::sync::private_write(&stamp, VERSION.as_bytes());
                     } else if matches!(result, Ok(State::Available(_))) {
                         // Check promptly on next launch if an update was offered.
                         let _ = fs::remove_file(&stamp);
@@ -432,6 +449,33 @@ pub fn start(wake: impl Fn(bool) + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_success_stamp_only_applies_to_the_checked_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dir.path().join("update-check");
+        assert_eq!(last_success(&stamp), DAY);
+        for value in ["", "other"] {
+            fs::write(&stamp, value).unwrap();
+            assert_eq!(last_success(&stamp), DAY);
+        }
+        fs::write(&stamp, VERSION).unwrap();
+        assert!(last_success(&stamp) < DAY);
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_backup_even_if_the_new_target_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        assert!(needs_recovery(&target, dir.path()));
+        fs::write(&target, b"new").unwrap();
+        assert!(!needs_recovery(&target, dir.path()));
+        for backup in ["previous.exe", "previous.app"] {
+            let path = dir.path().join(backup);
+            fs::write(&path, b"previous").unwrap();
+            assert!(needs_recovery(&target, dir.path()));
+            fs::remove_file(path).unwrap();
+        }
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn failed_relaunch_restores_the_installed_bundle() {
