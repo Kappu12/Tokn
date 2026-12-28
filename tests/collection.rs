@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use tokn::{
-    collector::{Roots, run},
+    collector::{Roots, claude_status, run},
     usage::{Agent, Session, limits},
 };
 
@@ -98,6 +98,31 @@ fn windows_are_optional() {
         limits(&json!({"primary":{"used_percent":33}}), 0)[0].minutes,
         None
     );
+}
+
+#[test]
+fn claude_status_ignores_missing_limits_and_compresses_repeated_readings() {
+    let root = std::env::temp_dir().join(format!(
+        "tokn-claude-{}",
+        chrono::Local::now().timestamp_nanos_opt().unwrap()
+    ));
+    let now = chrono::Local::now().timestamp();
+    let report =
+        json!({"rate_limits":{"five_hour":{"used_percentage":15.5,"resets_at":now + 1800}}})
+            .to_string();
+    for _ in 0..5 {
+        claude_status(&root, report.as_bytes()).unwrap();
+    }
+    let limits = root.join("claude-limits.json");
+    let before = fs::read(&limits).unwrap();
+    claude_status(&root, b"{}" as &[u8]).unwrap();
+    claude_status(&root, br#"{"rate_limits":{"five_hour":null}}"# as &[u8]).unwrap();
+    assert_eq!(fs::read(&limits).unwrap(), before);
+    let history: Vec<tokn::usage::Limit> =
+        serde_json::from_slice(&fs::read(root.join("claude-history.json")).unwrap()).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].used, 15.5);
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn quota(at: i64, data: Value) -> String {

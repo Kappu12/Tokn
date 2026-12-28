@@ -304,8 +304,22 @@ fn titles(root: &Path) -> HashMap<String, String> {
 }
 pub fn claude_status(data: &Path, input: impl io::Read) -> io::Result<()> {
     let v: serde_json::Value = serde_json::from_reader(input)?;
-    let items = crate::usage::limits(&v["rate_limits"], Local::now().timestamp());
+    if !v["rate_limits"].is_object() {
+        return Ok(());
+    }
     fs::create_dir_all(data)?;
+    // Status hooks from simultaneous sessions update the same history.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join("claude-limits.lock"))?;
+    lock.lock()?;
+    let now = Local::now().timestamp();
+    let items = crate::usage::limits(&v["rate_limits"], now);
+    if items.is_empty() {
+        return Ok(());
+    }
     let path = data.join("claude-limits.json");
     let tmp = data.join(format!("claude-{}.tmp", std::process::id()));
     let history_path = data.join("claude-history.json");
@@ -313,8 +327,10 @@ pub fn claude_status(data: &Path, input: impl io::Read) -> io::Result<()> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    history.retain(|l| l.observed > Local::now().timestamp() - 16 * 86400);
-    history.extend(items.iter().cloned());
+    history.retain(|l| (now - 16 * 86400..=now).contains(&l.observed));
+    for item in &items {
+        item.record(&mut history);
+    }
     fs::write(&tmp, serde_json::to_vec(&history)?)?;
     fs::rename(&tmp, history_path)?;
     fs::write(&tmp, serde_json::to_vec(&items)?)?;
@@ -517,6 +533,11 @@ impl Index {
             }
             out.limits.push((Agent::Codex, windows));
         }
+        if let Ok(bytes) = fs::read(roots.data.join("claude-history.json"))
+            && let Ok(history) = serde_json::from_slice::<Vec<Limit>>(&bytes)
+        {
+            out.samples.insert(Agent::Claude, history);
+        }
         self.history.apply(&mut out);
         out.rows.sort_by_key(|r| std::cmp::Reverse(r.last));
 
@@ -535,12 +556,15 @@ impl Index {
             && let Ok(items) = serde_json::from_slice::<Vec<Limit>>(&data)
             && !items.is_empty()
         {
+            let samples = out.samples.entry(Agent::Claude).or_default();
+            for item in &items {
+                if !samples.iter().rev().take(3).any(|p| {
+                    p.observed == item.observed && p.same_window(item) && p.used == item.used
+                }) {
+                    samples.push(item.clone());
+                }
+            }
             out.limits.push((Agent::Claude, items))
-        }
-        if let Ok(bytes) = fs::read(roots.data.join("claude-history.json"))
-            && let Ok(history) = serde_json::from_slice::<Vec<Limit>>(&bytes)
-        {
-            out.samples.insert(Agent::Claude, history);
         }
         for samples in out.samples.values_mut() {
             samples.sort_by_key(|s| s.observed);

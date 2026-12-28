@@ -61,6 +61,23 @@ impl Limit {
             && !self.stale(next.observed)
             && (next.used == 0. || (self.same_window(next) && next.observed - self.observed <= 30))
     }
+    /// Keep transitions and occasional unchanged readings for the forecast.
+    /// Status hooks may be invoked many times per minute.
+    pub(crate) fn record(&self, history: &mut Vec<Limit>) {
+        if history
+            .iter()
+            .rev()
+            .take(3)
+            .find(|s| s.minutes == self.minutes)
+            .is_none_or(|s| {
+                s.used != self.used
+                    || !s.same_window(self)
+                    || self.observed.saturating_sub(s.observed) >= 900
+            })
+        {
+            history.push(self.clone());
+        }
+    }
     pub fn label(&self) -> String {
         match self.minutes {
             Some(10080) => "Weekly".into(),
@@ -204,18 +221,8 @@ impl Session {
                 *w = prev.clone();
                 continue;
             }
-            if at >= now - 16 * 86400
-                && self
-                    .samples
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .find(|s| s.minutes == w.minutes)
-                    .is_none_or(|s| {
-                        s.used != w.used || !s.same_window(w) || w.observed - s.observed >= 900
-                    })
-            {
-                self.samples.push(w.clone());
+            if at >= now - 16 * 86400 {
+                w.record(&mut self.samples);
             }
         }
         self.limit_at = at;
