@@ -32,8 +32,34 @@ pub struct Limit {
     pub observed: i64,
 }
 impl Limit {
+    pub fn remaining_at(&self, now: i64) -> Option<f64> {
+        (self.observed <= now
+            && self.reset.is_none_or(|t| t > now)
+            && (0.0..=100.0).contains(&self.used))
+        .then_some(100. - self.used)
+    }
     pub fn stale(&self, now: i64) -> bool {
-        now.saturating_sub(self.observed) > 900 || self.reset.is_some_and(|t| t <= now)
+        self.observed > now
+            || now.saturating_sub(self.observed) > 900
+            || self.reset.is_some_and(|t| t <= now)
+    }
+    /// Concurrent responses can disagree by a few seconds about the same reset.
+    pub fn same_window(&self, other: &Self) -> bool {
+        self.minutes == other.minutes
+            && match (self.reset, other.reset) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= 3,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+    /// A concurrent Codex stream can echo a lower value for a few seconds,
+    /// or report a new, empty window while the current one is still active.
+    /// Keep the previous observation time, so conflicts never refresh a reading.
+    pub(crate) fn conflicts_with(&self, next: &Self) -> bool {
+        self.minutes == next.minutes
+            && self.used > next.used
+            && !self.stale(next.observed)
+            && (next.used == 0. || (self.same_window(next) && next.observed - self.observed <= 30))
     }
     pub fn label(&self) -> String {
         match self.minutes {
@@ -62,15 +88,24 @@ pub fn limits(value: &Value, at: i64) -> Vec<Limit> {
         if !(0.0..=100.0).contains(&used) {
             return None;
         }
-        let minutes = w["window_minutes"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .or(default);
+        let minutes = match &w["window_minutes"] {
+            Value::Null => default,
+            v => Some(u32::try_from(v.as_u64()?).ok()?),
+        };
+        if minutes == Some(0) {
+            return None;
+        }
+        let reset = match &w["resets_at"] {
+            Value::Null => None,
+            v => Some(v.as_i64()?),
+        };
+        if reset.is_some_and(|t| t <= at || DateTime::from_timestamp(t, 0).is_none()) {
+            return None;
+        }
         Some(Limit {
             used,
             minutes,
-            reset: w["resets_at"].as_i64(),
+            reset,
             observed: at,
         })
     })
@@ -91,6 +126,8 @@ pub struct Session {
     pub samples: Vec<Limit>,
     pub limits: Vec<Limit>,
     pub limit_at: i64,
+    #[serde(default)]
+    pub(crate) limit_nanos: Option<u32>,
     pub offset: u64,
     pub skipped: u64,
     modern: bool,
@@ -139,12 +176,51 @@ impl Session {
         let rate = crate::pricing::estimate(model, usage, claude, count);
         let cost = self.costs.entry(when.date_naive()).or_default();
         cost.usd += rate.usd;
-        cost.covered += rate.covered;
+        cost.covered = cost.covered.saturating_add(rate.covered);
     }
     fn model(&mut self, s: &str) {
         if !s.is_empty() && s != "<synthetic>" && self.model != s {
             self.model = clean(s)
         }
+    }
+    fn codex_limits(&mut self, r: &Value, when: DateTime<Local>) {
+        let at = when.timestamp();
+        let nanos = when.timestamp_subsec_nanos();
+        let now = chrono::Utc::now().timestamp();
+        if !r.is_object()
+            || !(r["limit_id"].is_null() || matches!(r["limit_id"].as_str(), Some("" | "codex")))
+            || at > now
+            || (self.limit_at <= now && (at, Some(nanos)) < (self.limit_at, self.limit_nanos))
+        {
+            return;
+        }
+        let mut next = limits(r, at);
+        next.retain(|w| w.used != 0. || w.minutes.is_some() || w.reset.is_some());
+        if next.is_empty() {
+            return;
+        }
+        for w in &mut next {
+            if let Some(prev) = self.limits.iter().find(|prev| prev.conflicts_with(w)) {
+                *w = prev.clone();
+                continue;
+            }
+            if at >= now - 16 * 86400
+                && self
+                    .samples
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .find(|s| s.minutes == w.minutes)
+                    .is_none_or(|s| {
+                        s.used != w.used || !s.same_window(w) || w.observed - s.observed >= 900
+                    })
+            {
+                self.samples.push(w.clone());
+            }
+        }
+        self.limit_at = at;
+        self.limit_nanos = Some(nanos);
+        self.limits = next;
     }
     fn codex(&mut self, v: &Value, when: DateTime<Local>) {
         let p = &v["payload"];
@@ -196,32 +272,7 @@ impl Session {
                     self.last = at
                 }
                 "token_count" => {
-                    let r = &p["rate_limits"];
-                    if r.is_object()
-                        && matches!(text(r, "limit_id"), "" | "codex")
-                        && at >= self.limit_at
-                    {
-                        self.limit_at = at;
-                        self.limits = limits(r, at);
-                        if at >= Local::now().timestamp() - 16 * 86400 {
-                            for w in &self.limits {
-                                if self
-                                    .samples
-                                    .iter()
-                                    .rev()
-                                    .take(3)
-                                    .find(|s| s.minutes == w.minutes)
-                                    .is_none_or(|s| {
-                                        s.used != w.used
-                                            || s.reset != w.reset
-                                            || w.observed - s.observed >= 900
-                                    })
-                                {
-                                    self.samples.push(w.clone());
-                                }
-                            }
-                        }
-                    }
+                    self.codex_limits(&p["rate_limits"], when);
                     // Recent Codex writes both a per-response record and a counter notification.
                     if self.modern {
                         return;
@@ -237,7 +288,11 @@ impl Session {
                     } else {
                         cumulative.saturating_sub(self.checkpoint)
                     };
-                    self.checkpoint = cumulative;
+                    // A quota-only event carries no counter. It must not
+                    // reset the deduplication checkpoint for the next echo.
+                    if cumulative > 0 {
+                        self.checkpoint = cumulative;
+                    }
                     if amount > 0 {
                         self.last = self.last.max(at);
                         self.add(when, amount, &info["last_token_usage"], false)

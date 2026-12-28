@@ -94,7 +94,7 @@ impl Snapshot {
     pub fn day(&self, date: NaiveDate) -> u64 {
         self.days
             .get(&date)
-            .map(|m| m.values().sum())
+            .map(|m| m.values().copied().fold(0, u64::saturating_add))
             .unwrap_or_default()
     }
     pub fn summary(&self) -> String {
@@ -206,6 +206,15 @@ fn cached(c: &Connection, path: &Path, agent: Agent) -> Option<Entry> {
         )
         .ok()?;
     let session: Session = serde_json::from_slice(&bytes).ok()?;
+    // Older readers dropped valid readings on empty events and retained
+    // conflicting zeros. Reparse affected recent logs once if still available.
+    if agent == Agent::Codex
+        && session.limit_nanos.is_none()
+        && session.limit_at >= Local::now().timestamp() - 16 * 86400
+        && path.is_file()
+    {
+        return None;
+    }
     // Invalidate older summaries that retained replayed parent metadata.
     if agent == Agent::Codex
         && let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -320,7 +329,9 @@ impl History {
     fn apply(&self, out: &mut Snapshot) {
         for (&day, models) in &self.days {
             // The final day may already contain new activity since export.
-            if Some(day) == self.partial_day && out.day(day) >= models.values().sum() {
+            if Some(day) == self.partial_day
+                && out.day(day) >= models.values().copied().fold(0, u64::saturating_add)
+            {
                 continue;
             }
             out.days.insert(day, models.clone());
@@ -341,6 +352,34 @@ impl History {
             }
             points.retain(|p| last.get(&p.minutes).is_none_or(|t| p.observed > *t));
             points.extend_from_slice(samples);
+        }
+    }
+}
+
+/// Reconcile across logs as well as within each one. An older response can
+/// arrive last in another thread. Never advance the timestamp of a held value.
+fn reconcile_codex(history: &mut Vec<Limit>, current: &mut [Limit]) {
+    history.sort_by(|a, b| {
+        a.observed
+            .cmp(&b.observed)
+            .then_with(|| b.used.total_cmp(&a.used))
+    });
+    let mut latest = HashMap::<_, Limit>::new();
+    history.retain(|w| {
+        if let Some(prev) = latest.get(&w.minutes)
+            && (prev.conflicts_with(w)
+                || (prev.observed == w.observed && prev.used == w.used && prev.same_window(w)))
+        {
+            return false;
+        }
+        latest.insert(w.minutes, w.clone());
+        true
+    });
+    for w in current {
+        if let Some(prev) = latest.get(&w.minutes)
+            && (prev.observed > w.observed || prev.conflicts_with(w))
+        {
+            *w = prev.clone();
         }
     }
 }
@@ -377,8 +416,14 @@ impl Index {
             };
             // A rollout can briefly exist in both the active and archive directories.
             let prev = selected.entry((e.agent.name(), key)).or_insert(e);
-            if (s.last, s.total, e.stamp.modified)
-                > (prev.session.last, prev.session.total, prev.stamp.modified)
+            if (s.last, s.total, s.limit_at, s.limit_nanos, e.stamp.modified)
+                > (
+                    prev.session.last,
+                    prev.session.total,
+                    prev.session.limit_at,
+                    prev.session.limit_nanos,
+                    prev.stamp.modified,
+                )
             {
                 *prev = e
             }
@@ -388,32 +433,38 @@ impl Index {
         for ((_, id), e) in selected {
             let s = &e.session;
             if e.agent == Agent::Codex
-                && s.limit_at > 0
-                && quota.is_none_or(|q: &Session| q.limit_at < s.limit_at)
+                && !s.limits.is_empty()
+                && (1..=now).contains(&s.limit_at)
+                && quota.is_none_or(|q: &Session| {
+                    (q.limit_at, q.limit_nanos) < (s.limit_at, s.limit_nanos)
+                })
             {
                 quota = Some(s)
+            }
+            if !s.samples.is_empty() || !s.limits.is_empty() {
+                out.samples.entry(e.agent).or_default().extend(
+                    s.samples
+                        .iter()
+                        .chain(&s.limits)
+                        .filter(|w| (now - 16 * 86400..=now).contains(&w.observed))
+                        .cloned(),
+                );
             }
             if s.last == 0 && s.total == 0 {
                 continue;
             }
-            out.totals[usize::from(e.agent == Agent::Claude)] += s.total;
-            if !s.samples.is_empty() {
-                out.samples.entry(e.agent).or_default().extend(
-                    s.samples
-                        .iter()
-                        .filter(|w| w.observed >= now - 16 * 86400)
-                        .cloned(),
-                );
-            }
+            let total = &mut out.totals[usize::from(e.agent == Agent::Claude)];
+            *total = total.saturating_add(s.total);
             for (day, c) in &s.costs {
                 let sum = out.costs.entry(*day).or_default();
                 sum.usd += c.usd;
-                sum.covered += c.covered;
+                sum.covered = sum.covered.saturating_add(c.covered);
             }
             for (day, models) in &s.days {
                 let target = out.days.entry(*day).or_default();
                 for (model, value) in models {
-                    *target.entry(model.clone()).or_default() += value
+                    let slot = target.entry(model.clone()).or_default();
+                    *slot = slot.saturating_add(*value);
                 }
             }
             let title = self.names.get(&s.id).unwrap_or(&s.title);
@@ -452,6 +503,13 @@ impl Index {
                 out.rows.push(row);
             }
         }
+        if let Some(s) = quota {
+            let mut windows = s.limits.clone();
+            if let Some(samples) = out.samples.get_mut(&Agent::Codex) {
+                reconcile_codex(samples, &mut windows);
+            }
+            out.limits.push((Agent::Codex, windows));
+        }
         self.history.apply(&mut out);
         out.rows.sort_by_key(|r| std::cmp::Reverse(r.last));
 
@@ -466,11 +524,6 @@ impl Index {
                 row
             }),
         );
-        if let Some(s) = quota
-            && !s.limits.is_empty()
-        {
-            out.limits.push((Agent::Codex, s.limits.clone()))
-        }
         if let Ok(data) = fs::read(roots.data.join("claude-limits.json"))
             && let Ok(items) = serde_json::from_slice::<Vec<Limit>>(&data)
             && !items.is_empty()

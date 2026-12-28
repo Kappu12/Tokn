@@ -44,13 +44,34 @@ fn modern_codex_counts_each_response_once_even_with_legacy_echoes() {
 #[test]
 fn incomplete_lines_and_legacy_duplicates() {
     let mut s = Session::default();
-    let data = legacy(120) + &legacy(120) + &legacy(240);
+    let data = legacy(120)
+        + &event("event_msg", json!({"type":"token_count","info":null}))
+        + &legacy(120)
+        + &legacy(240);
     s.read(Agent::Codex, &data.as_bytes()[..data.len() - 4], false)
         .unwrap();
     assert_eq!(s.total, 120);
     s.read(Agent::Codex, &data.as_bytes()[s.offset as usize..], false)
         .unwrap();
     assert_eq!(s.total, 240);
+}
+
+#[test]
+fn future_event_cannot_pin_the_file_and_an_expired_primary_leaves_the_weekly_reading() {
+    let mut s = Session::default();
+    let now = chrono::Local::now().timestamp();
+    let data = quota(now + 3600, weekly(100, now + 604800))
+        + &quota(
+            now,
+            json!({
+                "primary":{"used_percent":100,"window_minutes":300,"resets_at":now},
+                "secondary":{"used_percent":22,"window_minutes":10080,"resets_at":now+7200}
+            }),
+        );
+    s.read(Agent::Codex, data.as_bytes(), false).unwrap();
+    assert_eq!(s.limits.len(), 1);
+    assert_eq!(s.limits[0].minutes, Some(10080));
+    assert_eq!(s.limits[0].remaining_at(now), Some(78.));
 }
 
 #[test]
@@ -77,6 +98,115 @@ fn windows_are_optional() {
         limits(&json!({"primary":{"used_percent":33}}), 0)[0].minutes,
         None
     );
+}
+
+fn quota(at: i64, data: Value) -> String {
+    let timestamp = chrono::DateTime::from_timestamp(at, 0)
+        .unwrap()
+        .to_rfc3339();
+    json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"token_count","rate_limits":data}})
+        .to_string() + "\n"
+}
+
+fn weekly(used: u32, reset: i64) -> Value {
+    json!({"limit_id":"codex","primary":{"used_percent":used,"window_minutes":10080,"resets_at":reset}})
+}
+
+#[test]
+fn malformed_expired_and_unrelated_events_do_not_clear_a_valid_quota() {
+    let mut s = Session::default();
+    let now = chrono::Local::now().timestamp();
+    let mut data = quota(now - 10, weekly(16, now + 900));
+    for r in [
+        json!({"primary":null,"secondary":null}),
+        json!({"primary":{"used_percent":0}}),
+        json!({"primary":{"used_percent":9,"window_minutes":0}}),
+        json!({"primary":{"used_percent":9,"resets_at":"invalid"}}),
+        json!({"primary":{"used_percent":101}}),
+        json!({"limit_id":"other","primary":{"used_percent":100}}),
+        weekly(100, now - 1),
+    ] {
+        data += &quota(now, r);
+    }
+    s.read(Agent::Codex, data.as_bytes(), false).unwrap();
+    let w = &s.limits[0];
+    assert_eq!(w.observed, now - 10);
+    assert_eq!(w.remaining_at(now), Some(84.));
+    assert_eq!(w.remaining_at(now - 11), None);
+    assert_eq!(w.remaining_at(now + 900), None);
+}
+
+#[test]
+fn transient_zeros_do_not_refresh_usage_or_mask_a_real_reset() {
+    let now = chrono::Local::now().timestamp();
+    let mut s = Session::default();
+    let earlier = now - 600;
+    let mut data = quota(earlier, weekly(51, now));
+    for delta in [1, 200, 400, 599] {
+        data += &quota(earlier + delta, weekly(0, now + 604800));
+    }
+    s.read(Agent::Codex, data.as_bytes(), false).unwrap();
+    assert_eq!(s.limits[0].observed, earlier);
+    assert_eq!(s.limits[0].used, 51.);
+    s.read(
+        Agent::Codex,
+        quota(now, weekly(0, now + 604800)).as_bytes(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.limits[0].observed, now);
+    assert_eq!(s.limits[0].used, 0.);
+
+    let mut s = Session::default();
+    let data = quota(now - 901, weekly(12, now + 86400)) + &quota(now, weekly(0, now + 604800));
+    s.read(Agent::Codex, data.as_bytes(), false).unwrap();
+    assert_eq!(s.limits[0].used, 0.);
+}
+
+#[test]
+fn concurrent_quota_only_streams_reconcile_echoes_and_refresh_after_cache_restart() {
+    let root = std::env::temp_dir().join(format!(
+        "tokn-quota-{}",
+        chrono::Local::now().timestamp_nanos_opt().unwrap()
+    ));
+    let roots = Roots {
+        codex: root.join("codex"),
+        claude: root.join("claude"),
+        data: root.join("data"),
+    };
+    let dir = roots.codex.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let now = chrono::Local::now().timestamp();
+    let reset = now + 12345;
+    let path = dir.join("a.jsonl");
+    let log = quota(now - 300, weekly(55, reset));
+    fs::write(&path, &log).unwrap();
+    fs::write(dir.join("b.jsonl"), quota(now - 298, weekly(53, reset + 2))).unwrap();
+    fs::write(
+        dir.join("c.jsonl"),
+        quota(now - 295, weekly(0, now + 604800)) + &quota(now - 100, weekly(0, now + 604800)),
+    )
+    .unwrap();
+    let read = || {
+        let mut snapshot = None;
+        run(roots.clone(), false, |s| {
+            if s.pending == 0 {
+                snapshot = Some(s);
+            }
+            true
+        });
+        snapshot.unwrap()
+    };
+    let first = read();
+    assert_eq!(first.limits[0].1[0].used, 55.);
+    assert_eq!(first.limits[0].1[0].observed, now - 300);
+    assert_eq!(first.samples[&Agent::Codex].len(), 1);
+    fs::write(&path, log + &quota(now, weekly(56, reset - 1))).unwrap();
+    let second = read();
+    assert_eq!(second.limits[0].1[0].used, 56.);
+    assert_eq!(second.samples[&Agent::Codex].len(), 2);
+    assert!(first.limits[0].1[0].same_window(&second.limits[0].1[0]));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(not(target_os = "macos"))]

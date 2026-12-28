@@ -33,7 +33,7 @@ pub fn popup(
         _ => (now.timestamp() - 86400, now.timestamp()),
     };
     for p in history.iter().filter(|s| s.minutes == w.minutes) {
-        if p.observed >= begin && p.observed <= end && p.reset == w.reset {
+        if p.observed >= begin && p.observed <= end && p.same_window(w) {
             let x = (p.observed - begin) as f32 / (end - begin) as f32;
             points.push((x, p.used as f32 / 100.));
         }
@@ -43,7 +43,7 @@ pub fn popup(
             let age = (today - date.date_naive()).num_days();
             if (0..14).contains(&age) && p.observed >= prev.observed {
                 let ix = 13 - age as usize;
-                if prev.reset == p.reset {
+                if prev.same_window(p) {
                     daily[ix] += (p.used - prev.used).max(0.);
                     known[ix] = true;
                 } else if prev.reset.is_some_and(|t| t <= p.observed) && p.reset > prev.reset {
@@ -67,8 +67,13 @@ pub fn popup(
         false,
         FG,
     );
+    let prefix = if w.stale(now.timestamp()) {
+        "Last · "
+    } else {
+        ""
+    };
     c.end(
-        &format!("{:.0}% left", 100. - w.used),
+        &format!("{prefix}{} left", tokn::quota_percent(100. - w.used)),
         361.,
         top + 21.,
         140.,
