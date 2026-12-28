@@ -209,6 +209,58 @@ fn concurrent_quota_only_streams_reconcile_echoes_and_refresh_after_cache_restar
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn cache_upgrade_repairs_recent_blank_quota_and_preserves_pruned_totals() {
+    let root = std::env::temp_dir().join(format!(
+        "tokn-old-cache-{}",
+        chrono::Local::now().timestamp_nanos_opt().unwrap()
+    ));
+    let roots = Roots {
+        codex: root.join("codex"),
+        claude: root.join("claude"),
+        data: root.join("data"),
+    };
+    let dir = roots.codex.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let now = chrono::Local::now().timestamp();
+    let live = dir.join("live.jsonl");
+    let pruned = dir.join("pruned.jsonl");
+    fs::write(&live, legacy(120) + &quota(now, weekly(58, now + 1800))).unwrap();
+    fs::write(&pruned, legacy(120)).unwrap();
+    run(roots.clone(), false, |_| true);
+    fs::remove_file(pruned).unwrap();
+    {
+        let db = rusqlite::Connection::open(roots.data.join("usage.sqlite")).unwrap();
+        let path = live.to_str().unwrap();
+        let summary: Vec<u8> = db
+            .query_row(
+                "SELECT summary FROM files_v1 WHERE path=?1",
+                [path],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut old: Value = serde_json::from_slice(&summary).unwrap();
+        old.as_object_mut().unwrap().remove("limit_nanos");
+        old["limits"] = json!([]);
+        db.execute(
+            "UPDATE files_v1 SET summary=?1 WHERE path=?2",
+            rusqlite::params![serde_json::to_vec(&old).unwrap(), path],
+        )
+        .unwrap();
+    }
+    let mut repaired = false;
+    run(roots, false, |s| {
+        assert_eq!(s.totals[0], 240);
+        if s.pending == 0 {
+            assert_eq!(s.limits[0].1[0].used, 58.);
+            repaired = true;
+        }
+        true
+    });
+    assert!(repaired);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn compressed_and_active_copies_do_not_double_count() {

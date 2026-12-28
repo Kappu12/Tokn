@@ -149,6 +149,22 @@ struct Entry {
     stamp: Stamp,
     session: Arc<Session>,
 }
+impl Entry {
+    // Older readers dropped valid readings on empty events and retained
+    // conflicting zeros. Reparse only a suspect *recent* source, keeping
+    // its totals visible until the replacement has been read successfully.
+    fn refresh_quota(&self, now: i64) -> bool {
+        let s = &self.session;
+        self.agent == Agent::Codex
+            && s.limit_nanos.is_none()
+            && s.limit_at >= now - 900
+            && (s.limits.is_empty()
+                || s.limit_at > now
+                || s.limits
+                    .iter()
+                    .any(|w| w.used == 0. || w.remaining_at(w.observed).is_none()))
+    }
+}
 fn collect(path: &Path, agent: Agent, old: Option<&Entry>) -> io::Result<Entry> {
     let mark = stamp(path)?;
     let mut f = File::open(path)?;
@@ -206,15 +222,6 @@ fn cached(c: &Connection, path: &Path, agent: Agent) -> Option<Entry> {
         )
         .ok()?;
     let session: Session = serde_json::from_slice(&bytes).ok()?;
-    // Older readers dropped valid readings on empty events and retained
-    // conflicting zeros. Reparse affected recent logs once if still available.
-    if agent == Agent::Codex
-        && session.limit_nanos.is_none()
-        && session.limit_at >= Local::now().timestamp() - 16 * 86400
-        && path.is_file()
-    {
-        return None;
-    }
     // Invalidate older summaries that retained replayed parent metadata.
     if agent == Agent::Codex
         && let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -694,14 +701,14 @@ pub fn run(roots: Roots, watch: bool, mut publish: impl FnMut(Snapshot) -> bool)
                 }
             }
             list.sort_by_key(|(mark, _, _)| std::cmp::Reverse(mark.modified));
+            let now = Local::now().timestamp();
             for (mark, path, agent) in list {
-                if index.entries.get(&path).is_some_and(|e| e.stamp == mark)
-                    || !index.pending.insert(path.clone())
-                {
+                let prev = index.entries.get(&path).filter(|e| !e.refresh_quota(now));
+                if prev.is_some_and(|e| e.stamp == mark) || !index.pending.insert(path.clone()) {
                     continue;
                 }
                 let queue = if packed(&path) { &cold } else { &live };
-                let _ = queue.send((path.clone(), agent, index.entries.get(&path).cloned()));
+                let _ = queue.send((path, agent, prev.cloned()));
             }
             changed = true;
         }
