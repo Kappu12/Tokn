@@ -622,9 +622,11 @@ impl Panel {
                 false,
                 WHITE,
             );
-            let stale = windows.iter().any(|l| l.stale(time));
+            let all_stale = windows.iter().all(|l| l.stale(time));
             c.end(
-                if stale {
+                if windows.iter().all(|l| l.remaining_at(time).is_none()) {
+                    "Awaiting new reading"
+                } else if all_stale {
                     "Last known · remaining"
                 } else {
                     "Remaining"
@@ -647,22 +649,22 @@ impl Panel {
                 } else {
                     quota_forecast(l, &[], time).tick_pct.map(|t| t as f32)
                 };
+                let value = l.remaining_at(time);
+                let stale = l.stale(time);
+                let mut label = l.label();
+                if stale && !all_stale && value.is_some() {
+                    label.push_str(" · last");
+                }
                 c.text(
-                    &l.label(),
+                    &label,
                     x,
                     y + 45.,
                     w - 49.,
                     12,
                     if focused { ICE } else { DIM },
                 );
-                let expired = l.reset.is_some_and(|r| r <= time);
-                let value = (100. - l.used).clamp(0., 100.);
                 c.label(
-                    &if expired {
-                        "—".to_string()
-                    } else {
-                        quota_percent(100. - l.used)
-                    },
+                    &value.map_or_else(|| "—".into(), quota_percent),
                     x + w - 52.,
                     y + 45.,
                     52.,
@@ -672,7 +674,7 @@ impl Panel {
                     WHITE,
                 );
                 c.box_fill(x, y + 60., w, 5., 2.5, 0xff444951);
-                if !expired {
+                if let Some(value) = value {
                     c.box_fill(
                         x,
                         y + 60.,

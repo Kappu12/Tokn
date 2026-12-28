@@ -67,7 +67,7 @@ pub fn quota_forecast(current: &Limit, history: &[Limit], now: i64) -> Reading {
     estimate(
         current.used,
         window,
-        current.stale(now) || current.observed > now,
+        current.stale(now),
         Duration::from_secs(now.abs_diff(current.observed)),
         |w| recent_rate(current, history, w),
     )
@@ -149,7 +149,7 @@ fn recent_rate(current: &Limit, history: &[Limit], window: FixedWindow) -> Optio
         .iter()
         .rev()
         .take_while(|p| p.observed > start)
-        .filter(|p| p.minutes == current.minutes && p.reset == current.reset)
+        .filter(|p| p.same_window(current))
         .map(|p| (p.observed, p.used));
     for (time, value) in samples.chain([(start, 0.0)]) {
         if time >= end || !(0.0..=100.0).contains(&value) {
@@ -286,6 +286,27 @@ mod tests {
         assert!(
             matches!(r.pace, Pace::Fast { until_exhaustion: t } if (27..31).contains(&(t.as_secs()/3600)))
         );
+    }
+
+    #[test]
+    fn small_reset_time_differences_do_not_erase_the_recent_rate() {
+        let current = weekly(120, 60.);
+        let prev = weekly(108, 30.);
+        let forecast = |history: &[Limit]| quota_forecast(&current, history, current.observed);
+        let matched = forecast(std::slice::from_ref(&prev));
+        assert_ne!(matched, forecast(&[]));
+        for offset in [-3, -1, 1, 3] {
+            let jitter = Limit {
+                reset: prev.reset.map(|t| t + offset),
+                ..prev.clone()
+            };
+            assert_eq!(forecast(&[jitter]), matched);
+        }
+        let separate = Limit {
+            reset: prev.reset.map(|t| t + 60),
+            ..prev
+        };
+        assert_eq!(forecast(&[separate]), forecast(&[]));
     }
 
     #[test]

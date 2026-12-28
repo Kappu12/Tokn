@@ -132,11 +132,7 @@ impl Settings {
                     )
                 })
                 .flat_map(|(_, ls)| ls)
-                .filter(|l| {
-                    l.observed <= now
-                        && l.reset.is_none_or(|t| t > now)
-                        && (0.0..=100.0).contains(&l.used)
-                })
+                .filter(|l| l.remaining_at(now).is_some())
                 // A stale agent must not pin the combined line while the other
                 // one is still reporting fresh usage.
                 .max_by(|a, b| {
